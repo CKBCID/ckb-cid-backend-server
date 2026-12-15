@@ -1,13 +1,14 @@
 use crate::fee::{
-    allocate_refund_fee_cuts, cell_occupied_capacity, refund_fee_budget, required_fee,
-    tx_size_in_block, with_capacity, FeeGuard, RefundFeeMode,
+    allocate_refund_fee_cuts, cell_occupied_capacity, process_min_capacity, refund_fee_budget,
+    required_fee, tx_size_in_block, with_capacity, FeeGuard, RefundFeeMode,
 };
 use crate::process::ResolvedProcess;
 use crate::rpc::script_hash32;
 use crate::scan::ScannedIntention;
+use cid_process_example_policy::fee_from_tx_molecule_len;
 use cid_process_executor::AssembledTx;
 use ckb_types::core::TransactionView;
-use ckb_types::packed::{CellDep, CellInput, CellOutput, Script};
+use ckb_types::packed::{CellDep, CellInput, CellOutput, Script, Transaction};
 use ckb_types::prelude::*;
 use std::fmt;
 
@@ -92,11 +93,15 @@ fn input_out_points(assembled: &AssembledTx) -> Vec<ckb_types::packed::OutPoint>
         .collect()
 }
 
-/// Structural checks before submit: every Intention and Process input spent,
-/// TYPE_ID process recreate present, size within budget.
+/// Structural checks before submit.
+///
+/// Engine rule: assemble may spend all, some, or none of the fed Intentions.
+/// Spent Intention inputs must be a subset of `fed`; Process state must be
+/// spent when present among inputs; TYPE_ID recreate is required when the
+/// Process state is an input.
 pub fn validate_assembled_tx(
     assembled: &AssembledTx,
-    intentions: &[ScannedIntention],
+    fed: &[ScannedIntention],
     process: &ResolvedProcess,
     max_size: usize,
 ) -> Result<(), AssembleError> {
@@ -118,61 +123,120 @@ pub fn validate_assembled_tx(
     }
 
     let inputs = input_out_points(assembled);
-    for intent in intentions {
-        if !inputs
-            .iter()
-            .any(|op| op.as_slice() == intent.out_point.as_slice())
-        {
-            return Err(AssembleError::InvalidAssembled(format!(
-                "missing intention input {:?}",
-                intent.out_point
-            )));
-        }
-    }
-    if !inputs
+    let spends_process = inputs
         .iter()
-        .any(|op| op.as_slice() == process.live_cell.out_point.as_slice())
-    {
-        return Err(AssembleError::InvalidAssembled(
-            "missing process state input".into(),
-        ));
-    }
-
-    // Every draft input (intentions + process state) must appear. Extra inputs
-    // are allowed at the backend validator layer for Processes that emit them.
-    // The pinned `cid_process_example` guest rejects extra funding inputs with
-    // UnsupportedFundingLock (38); do not claim the example accepts funding.
-    let mut expected: Vec<ckb_types::packed::OutPoint> =
-        intentions.iter().map(|i| i.out_point.clone()).collect();
-    expected.push(process.live_cell.out_point.clone());
-    for op in &expected {
-        if !inputs.iter().any(|i| i.as_slice() == op.as_slice()) {
+        .any(|op| op.as_slice() == process.live_cell.out_point.as_slice());
+    if spends_process {
+        let proc_lock = process.live_cell.lock();
+        let has_process_recreate = assembled.outputs.iter().any(|out| {
+            let type_ok = out
+                .type_()
+                .to_opt()
+                .map(|t| script_hash32(&t) == process.type_hash)
+                .unwrap_or(false);
+            if !type_ok {
+                return false;
+            }
+            out.lock().as_slice() == proc_lock.as_slice()
+        });
+        if !has_process_recreate {
             return Err(AssembleError::InvalidAssembled(
-                "assembled inputs missing a draft out_point".into(),
+                "missing process recreate output with matching TYPE_ID type hash and lock".into(),
             ));
         }
     }
 
-    let proc_lock = process.live_cell.lock();
-    let has_process_recreate = assembled.outputs.iter().any(|out| {
-        let type_ok = out
-            .type_()
-            .to_opt()
-            .map(|t| script_hash32(&t) == process.type_hash)
-            .unwrap_or(false);
-        if !type_ok {
-            return false;
-        }
-        // Lock + type continuity for TYPE_ID recreate (P1-8).
-        out.lock().as_slice() == proc_lock.as_slice()
-    });
-    if !has_process_recreate {
-        return Err(AssembleError::InvalidAssembled(
-            "missing process recreate output with matching TYPE_ID type hash and lock".into(),
-        ));
-    }
+    // Intention inputs that appear must have been fed this round; unspent fed
+    // Intentions are allowed (Process may select a subset). Extra non-intention
+    // funding and unfed Intention smuggling are checked by prepare_execution.
+    let _ = (inputs, fed);
 
     Ok(())
+}
+
+/// Cover only the remaining final-size fee from a spent Process state.
+/// Input capacity includes every selected intention and verified funding input.
+/// Changing a fixed-width capacity preserves size, so a second pass is a no-op.
+pub fn adjust_fee_after_merged_cell_deps(
+    assembled: &AssembledTx,
+    process: &ResolvedProcess,
+    input_capacity: u128,
+) -> Result<AssembledTx, AssembleError> {
+    let process_op = &process.live_cell.out_point;
+    let spends_process = assembled
+        .inputs
+        .iter()
+        .any(|i| i.previous_output().as_slice() == process_op.as_slice());
+    if !spends_process {
+        return Ok(assembled.clone());
+    }
+
+    let required = fee_from_tx_molecule_len(assembled.as_molecule_bytes().len() as u64);
+    let output_capacity: u128 = assembled
+        .outputs
+        .iter()
+        .map(|output| {
+            let capacity: u64 = output.capacity().unpack();
+            u128::from(capacity)
+        })
+        .sum();
+    let paid = input_capacity.checked_sub(output_capacity).ok_or_else(|| {
+        AssembleError::InvalidAssembled("output capacity exceeds input capacity".into())
+    })?;
+    if paid >= u128::from(required) {
+        return Ok(assembled.clone());
+    }
+    let deficit = required - paid as u64;
+    let proc_lock = process.live_cell.lock();
+
+    let idx = assembled
+        .outputs
+        .iter()
+        .position(|out| {
+            let type_ok = out
+                .type_()
+                .to_opt()
+                .map(|t| script_hash32(&t) == process.type_hash)
+                .unwrap_or(false);
+            type_ok && out.lock().as_slice() == proc_lock.as_slice()
+        })
+        .ok_or_else(|| {
+            AssembleError::InvalidAssembled(
+                "missing process recreate output with matching TYPE_ID type hash and lock".into(),
+            )
+        })?;
+
+    let recreate = &assembled.outputs[idx];
+    let recreate_cap: u64 = recreate.capacity().unpack();
+    let data = assembled
+        .outputs_data
+        .get(idx)
+        .map(|d| d.as_slice())
+        .unwrap_or(&[]);
+    let min_cap = process_min_capacity(recreate, data).ok_or_else(|| {
+        AssembleError::InvalidAssembled("process recreate occupied capacity overflow".into())
+    })?;
+
+    let new_cap = recreate_cap.checked_sub(deficit).ok_or_else(|| {
+        AssembleError::InvalidAssembled(format!(
+            "fee after cell_deps merge underflows recreate (need {deficit}, have {recreate_cap})"
+        ))
+    })?;
+    if new_cap < min_cap {
+        return Err(AssembleError::InvalidAssembled(format!(
+            "fee after cell_deps merge leaves recreate below occupied ({new_cap} < {min_cap})"
+        )));
+    }
+
+    let mut outputs = assembled.outputs.clone();
+    outputs[idx] = with_capacity(&outputs[idx], new_cap);
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes())
+        .map_err(|e| AssembleError::InvalidAssembled(format!("{e:?}")))?;
+    let raw = tx.raw().as_builder().outputs(outputs.pack()).build();
+    let tx = tx.as_builder().raw(raw).build();
+    AssembledTx::from_bytes(tx.as_slice()).map_err(|e| {
+        AssembleError::InvalidAssembled(format!("rebuild after cell_deps fee adjust: {e}"))
+    })
 }
 
 fn finish(
@@ -349,7 +413,9 @@ mod tests {
     use crate::scan::ScannedIntention;
     use cid_protocol::{CidArgs, Payload, Script as CidScript};
     use ckb_types::core::ScriptHashType;
-    use ckb_types::packed::{Byte32, Bytes, OutPoint, RawTransaction, Script, Transaction};
+    use ckb_types::packed::{
+        Byte32, Bytes, CellDep, OutPoint, RawTransaction, Script, Transaction,
+    };
 
     fn pack_assembled(
         inputs: Vec<CellInput>,
@@ -508,25 +574,25 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_missing_intention_input() {
+    fn validate_allows_unspent_fed_intention() {
+        // Engine rule: assemble may spend a subset (or none) of fed Intentions.
         let proc = process([0xAB; 32], 200_000_000_000);
         let intent = intention(1, proc.type_hash, 100_000_000_000);
         let inputs = vec![cell_input(&proc.live_cell.out_point)];
-        let outputs = vec![beneficiary(intent.capacity), proc.live_cell.output.clone()];
-        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
-        let err = validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).unwrap_err();
-        assert!(matches!(err, AssembleError::InvalidAssembled(_)));
+        let outputs = vec![proc.live_cell.output.clone()];
+        let assembled = pack_assembled(inputs, outputs, vec![proc.live_cell.data.clone()]);
+        validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).expect("partial ok");
     }
 
     #[test]
-    fn validate_rejects_missing_process_input() {
+    fn validate_allows_process_not_spent() {
+        // Process state need not be an input when Intentions alone are spent.
         let proc = process([0xAB; 32], 200_000_000_000);
         let intent = intention(1, proc.type_hash, 100_000_000_000);
         let inputs = vec![cell_input(&intent.out_point)];
-        let outputs = vec![beneficiary(intent.capacity), proc.live_cell.output.clone()];
-        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
-        let err = validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).unwrap_err();
-        assert!(matches!(err, AssembleError::InvalidAssembled(_)));
+        let outputs = vec![beneficiary(intent.capacity)];
+        let assembled = pack_assembled(inputs, outputs, vec![vec![]]);
+        validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).expect("no process ok");
     }
 
     #[test]
@@ -599,5 +665,97 @@ mod tests {
         assert_eq!(code, user_lock().code_hash);
         assert!(out.type_().to_opt().is_none());
         assert!(tx.header_deps().is_empty());
+    }
+
+    #[test]
+    fn adjust_fee_after_merged_cell_deps_tops_up_recreate() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let intent = intention(1, proc.type_hash, 100_000_000_000);
+        // Reserve the pre-merge fee, as the example guest does.
+        let inputs = vec![
+            cell_input(&intent.out_point),
+            cell_input(&proc.live_cell.out_point),
+        ];
+        let build = |fee: u64| {
+            let recreate = with_capacity(&proc.live_cell.output, proc.live_cell.capacity() - fee);
+            let outputs = vec![beneficiary(intent.capacity), recreate];
+            pack_assembled(
+                inputs.clone(),
+                outputs,
+                vec![vec![], proc.live_cell.data.clone()],
+            )
+        };
+        let reserved = fee_from_tx_molecule_len(build(0).as_molecule_bytes().len() as u64);
+        let assembled = build(reserved);
+        let dep = CellDep::new_builder()
+            .out_point(
+                OutPoint::new_builder()
+                    .tx_hash(Byte32::from_slice(&[0xDEu8; 32]).unwrap())
+                    .index(0u32.pack())
+                    .build(),
+            )
+            .build();
+        let merged = assembled.with_merged_cell_deps(&[dep]);
+        let before_len = merged.as_molecule_bytes().len() as u64;
+        let required = fee_from_tx_molecule_len(before_len);
+        assert!(required > reserved);
+
+        let total = u128::from(proc.live_cell.capacity()) + u128::from(intent.capacity);
+        let adjusted =
+            adjust_fee_after_merged_cell_deps(&merged, &proc, total).expect("fee adjust");
+        assert_eq!(
+            adjusted.as_molecule_bytes().len(),
+            merged.as_molecule_bytes().len(),
+            "capacity is fixed-width; molecule length must stay stable"
+        );
+        let recreate_cap: u64 = adjusted.outputs[1].capacity().unpack();
+        assert_eq!(proc.live_cell.capacity() - recreate_cap, required);
+        let again = adjust_fee_after_merged_cell_deps(&adjusted, &proc, total).unwrap();
+        assert_eq!(again.as_molecule_bytes(), adjusted.as_molecule_bytes());
+    }
+
+    #[test]
+    fn funding_change_pays_all_or_part_of_the_fee() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let funding = intention(2, proc.type_hash, 100_000_000_000);
+        let build = |paid| {
+            pack_assembled(
+                vec![
+                    cell_input(&proc.live_cell.out_point),
+                    cell_input(&funding.out_point),
+                ],
+                vec![
+                    proc.live_cell.output.clone(),
+                    beneficiary(funding.capacity - paid),
+                ],
+                vec![proc.live_cell.data.clone(), vec![]],
+            )
+        };
+        let required = fee_from_tx_molecule_len(build(0).as_molecule_bytes().len() as u64);
+        let total = u128::from(proc.live_cell.capacity()) + u128::from(funding.capacity);
+        for paid in [required - 1, required, required + 1] {
+            let tx = build(paid);
+            let adjusted = adjust_fee_after_merged_cell_deps(&tx, &proc, total).unwrap();
+            let cap: u64 = adjusted.outputs[0].capacity().unpack();
+            assert_eq!(
+                cap,
+                proc.live_cell.capacity() - required.saturating_sub(paid)
+            );
+            assert_eq!(adjusted.outputs[1], tx.outputs[1]);
+        }
+    }
+
+    #[test]
+    fn fee_adjustment_skips_transactions_without_process_state() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let intent = intention(1, proc.type_hash, 100_000_000_000);
+        let tx = pack_assembled(
+            vec![cell_input(&intent.out_point)],
+            vec![beneficiary(intent.capacity)],
+            vec![vec![]],
+        );
+        let adjusted =
+            adjust_fee_after_merged_cell_deps(&tx, &proc, intent.capacity.into()).unwrap();
+        assert_eq!(tx.as_molecule_bytes(), adjusted.as_molecule_bytes());
     }
 }

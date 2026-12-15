@@ -42,21 +42,39 @@ mod tests {
     }
 
     #[test]
-    fn below_min_does_not_submit() {
+    fn assemble_none_does_not_starve_later_live_intentions() {
+        let (rpc, _) = setup(5);
+        let mut ssri = ScriptedSsri::mimic((1, 2));
+        ssri.mode = crate::scripted_ssri::Mode::AssembleNone;
+        let mut loop_ = loop_with_resolver(rpc, ssri, cfg(), 2);
+        for expected in [2, 2, 1] {
+            let report = loop_.tick();
+            assert_eq!(report.scanned, expected);
+            assert_eq!(report.submitted, 0);
+            assert_eq!(report.last_error, None);
+        }
+        let requests = loop_.ssri().filter_requests.lock().unwrap();
+        let mut fed = Vec::new();
+        for bytes in requests.iter() {
+            let request: cid_intention_filter::HandleRequest =
+                cid_intention_filter::decode_table(bytes).unwrap();
+            fed.extend(request.intentions.into_iter().map(|cell| cell.out_point));
+        }
+        let expected: Vec<_> = (1..=5)
+            .map(|i| crate::helpers::out_point(i, 0).as_slice().to_vec())
+            .collect();
+        assert_eq!(fed, expected);
+    }
+
+    #[test]
+    fn below_legacy_min_still_submits_under_engine_max() {
+        // Engine BatchPlan has max + handle_size only (no batch_min). A single
+        // Intention under max=2 is still fed and assembled.
         let (rpc, _) = setup(1);
         let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((2, 2)), cfg(), 2);
         let report = loop_.tick();
-        assert_eq!(report.submitted, 0);
-        assert_eq!(loop_.rpc().submitted().len(), 0);
-        assert_eq!(
-            loop_
-                .rpc()
-                .live_cells()
-                .iter()
-                .filter(|c| c.lock().code_hash().as_slice() == CID_CODE)
-                .count(),
-            1
-        );
+        assert_eq!(report.submitted, 1);
+        assert_eq!(loop_.rpc().submitted()[0].inputs().len(), 2); // 1 intention + process
     }
 
     #[test]

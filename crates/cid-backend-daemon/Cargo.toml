@@ -18,6 +18,7 @@ hex = "0.4"
 
 [dev-dependencies]
 cid-backend-core = { path = "../cid-backend-core" }
+cid-intention-filter = { workspace = true }
 cid-process-executor = { workspace = true }
 cid-protocol = { workspace = true }
 ckb-types = { workspace = true }

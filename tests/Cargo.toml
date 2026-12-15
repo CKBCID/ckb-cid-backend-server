@@ -11,6 +11,7 @@ ckb-hash = "0.119.0"
 cid-protocol = { workspace = true }
 cid-process-executor = { workspace = true }
 cid-intention-filter = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 serde_molecule = "1.1"
 
 [dev-dependencies]

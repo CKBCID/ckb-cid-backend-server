@@ -1,6 +1,6 @@
 //! End-to-end worker tick with the real example Process (EmbeddedSsri / ckb-vm):
-//! submitted tx bytes must equal `AssembledTx::as_molecule_bytes()` (backend fills
-//! nothing — one witness per input from the guest).
+//! submit = guest `Process.assemble` + host-merged execution `cell_deps` +
+//! post-merge Process recreate fee top-up (witnesses unchanged).
 
 #[cfg(test)]
 mod tests {
@@ -10,14 +10,16 @@ mod tests {
     use cid_backend_core::process::ProcessResolver;
     use cid_backend_core::rpc::script_hash32;
     use cid_backend_core::ssri::{EmbeddedSsri, SsriError, SsriHost};
+    use cid_intention_filter::{BatchPlan, HandleRequest};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload};
+    use ckb_types::packed::Transaction;
     use ckb_types::prelude::*;
 
     use crate::fake_rpc::FakeRpc;
     use crate::helpers::{
-        default_loop_config, fixture_process_entry, intention_cell, process_cell,
-        process_type_script, user_lock,
+        default_loop_config, fixture_process_entry, intention_cell, placeholder_code_dep,
+        process_cell, process_type_script, user_lock,
     };
 
     fn load_example_binary() -> Option<Vec<u8>> {
@@ -57,28 +59,34 @@ mod tests {
     }
 
     impl SsriHost for RecordingSsri {
-        fn filter(&self, binary: &[u8], request: &[u8]) -> Result<Vec<i8>, SsriError> {
-            self.inner.filter(binary, request)
+        fn new_context(&self, binary: &[u8]) -> Result<Vec<u8>, SsriError> {
+            self.inner.new_context(binary)
         }
 
-        fn get_batch_bounds(&self, binary: &[u8]) -> Result<(u32, u32), SsriError> {
-            self.inner.get_batch_bounds(binary)
+        fn get_batch_plan(&self, binary: &[u8]) -> Result<BatchPlan, SsriError> {
+            self.inner.get_batch_plan(binary)
+        }
+
+        fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+            self.inner.handle(binary, request)
         }
 
         fn assemble(
             &self,
             binary: &[u8],
-            draft_tx: &[u8],
+            context: &[u8],
             host: MockHost,
-        ) -> Result<AssembledTx, SsriError> {
-            let assembled = self.inner.assemble(binary, draft_tx, host)?;
-            *self.last.lock().unwrap() = Some(assembled.as_molecule_bytes().to_vec());
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            let assembled = self.inner.assemble(binary, context, host)?;
+            if let Some(ref tx) = assembled {
+                *self.last.lock().unwrap() = Some(tx.as_molecule_bytes().to_vec());
+            }
             Ok(assembled)
         }
     }
 
     #[test]
-    fn embedded_ssri_worker_submits_byte_identical_full_tx() {
+    fn embedded_ssri_worker_submits_merged_deps_with_fee_top_up() {
         let Some(bin) = load_example_binary() else {
             eprintln!("cid_process_example missing; skipping embedded SSRI e2e");
             return;
@@ -121,21 +129,38 @@ mod tests {
             .ssri()
             .last_assembled()
             .expect("assemble must have recorded molecule bytes");
-        assert_eq!(
-            submitted[0].data().as_slice(),
-            assembled.as_slice(),
-            "submitted tx must be byte-identical to Process.assemble output"
-        );
+        let guest = Transaction::from_slice(&assembled).expect("guest assemble molecule");
+        assert!(guest.raw().cell_deps().is_empty());
+        // Fallback binary has no on-chain code cell. Only the fixture's
+        // configured code dependency should be added to the guest transaction.
+        let raw = guest
+            .raw()
+            .as_builder()
+            .cell_deps(vec![placeholder_code_dep()].pack())
+            .build();
+        let merged = guest.as_builder().raw(raw).build();
+        let expected_fee = merged.as_slice().len() as u64 + 4;
+        let mut outputs: Vec<_> = merged.raw().outputs().into_iter().collect();
+        outputs[0] = outputs[0]
+            .clone()
+            .as_builder()
+            .capacity((500_0000_0000u64 - expected_fee).pack())
+            .build();
+        let raw = merged.raw().as_builder().outputs(outputs.pack()).build();
+        let expected = merged.as_builder().raw(raw).build();
+        // Includes version, witnesses, dependency order and all non-fee fields.
+        assert_eq!(submitted[0].data().as_slice(), expected.as_slice());
         assert_eq!(
             submitted[0].witnesses().len(),
             submitted[0].inputs().len(),
             "one witness per input; backend fills nothing"
         );
-        // Guest-owned fee: process recreate capacity < input capacity.
         let proc_out_cap: u64 = submitted[0].outputs().get(0).unwrap().capacity().unpack();
-        assert!(
-            proc_out_cap < 500_0000_0000,
-            "Process must deduct floor((len+4)*1000/1000) fee from recreate"
+        let required = (submitted[0].data().as_slice().len() as u64).saturating_add(4);
+        assert_eq!(
+            500_0000_0000 - proc_out_cap,
+            required,
+            "recreate must pay final-size fee after cell_deps merge"
         );
     }
 }

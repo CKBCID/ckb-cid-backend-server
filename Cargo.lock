@@ -97,6 +97,7 @@ name = "cid-backend-daemon"
 version = "0.1.0"
 dependencies = [
  "cid-backend-core",
+ "cid-intention-filter",
  "cid-process-executor",
  "cid-protocol",
  "ckb-hash 0.119.0",
@@ -124,6 +125,7 @@ dependencies = [
  "cid-protocol",
  "ckb-hash 0.119.0",
  "ckb-types",
+ "serde",
  "serde_molecule",
  "tracing-subscriber",
 ]
@@ -131,15 +133,17 @@ dependencies = [
 [[package]]
 name = "cid-intention-filter"
 version = "0.1.0"
-source = "git+https://github.com/ashuralyk/ckb-common-intention-dispatcher?rev=b2d01e0a5a9760c8ee627633365aa98dd7a99859#b2d01e0a5a9760c8ee627633365aa98dd7a99859"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=66f3ecc3ea8517568ba7674a2273c919c9b7692e#66f3ecc3ea8517568ba7674a2273c919c9b7692e"
 dependencies = [
  "cid-protocol",
+ "serde",
+ "serde_molecule",
 ]
 
 [[package]]
 name = "cid-process-example-policy"
 version = "0.1.0"
-source = "git+https://github.com/ashuralyk/ckb-common-intention-dispatcher?rev=b2d01e0a5a9760c8ee627633365aa98dd7a99859#b2d01e0a5a9760c8ee627633365aa98dd7a99859"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=66f3ecc3ea8517568ba7674a2273c919c9b7692e#66f3ecc3ea8517568ba7674a2273c919c9b7692e"
 dependencies = [
  "cid-intention-filter",
  "cid-protocol",
@@ -148,7 +152,7 @@ dependencies = [
 [[package]]
 name = "cid-process-executor"
 version = "0.1.0"
-source = "git+https://github.com/ashuralyk/ckb-common-intention-dispatcher?rev=b2d01e0a5a9760c8ee627633365aa98dd7a99859#b2d01e0a5a9760c8ee627633365aa98dd7a99859"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=66f3ecc3ea8517568ba7674a2273c919c9b7692e#66f3ecc3ea8517568ba7674a2273c919c9b7692e"
 dependencies = [
  "anyhow",
  "cid-intention-filter",
@@ -164,7 +168,7 @@ dependencies = [
 [[package]]
 name = "cid-protocol"
 version = "0.1.0"
-source = "git+https://github.com/ashuralyk/ckb-common-intention-dispatcher?rev=b2d01e0a5a9760c8ee627633365aa98dd7a99859#b2d01e0a5a9760c8ee627633365aa98dd7a99859"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=66f3ecc3ea8517568ba7674a2273c919c9b7692e#66f3ecc3ea8517568ba7674a2273c919c9b7692e"
 dependencies = [
  "serde",
  "serde_molecule",

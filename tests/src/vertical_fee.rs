@@ -1,4 +1,5 @@
-//! The guest pays DigestOk fees; the backend applies the configured fee policy to authorized refunds.
+//! DigestOk fees follow the guest rate; after host `cell_deps` merge the daemon
+//! tops up Process recreate capacity. Authorized refunds use the configured fee policy.
 
 #[cfg(test)]
 mod tests {
@@ -13,6 +14,7 @@ mod tests {
     use crate::scripted_ssri::ScriptedSsri;
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refund_keeps_exact_capacity_no_process_fee() {
         let rpc = FakeRpc::new();
         rpc.insert_cell(code_cell(0xA0, PROC_CODE_ARGS, FIXTURE_ELF.to_vec()));
@@ -50,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_ok_fee_guard_is_none_passthrough() {
+    fn digest_ok_tops_up_fee_after_cell_deps_merge() {
         let rpc = FakeRpc::new();
         let ts = process_type_script(1);
         let hash = script_hash32(&ts);
@@ -72,13 +74,17 @@ mod tests {
             .collect();
         assert_eq!(caps.len(), 2);
         assert_eq!(caps[1], 100_0000_0000, "beneficiary capacity preserved");
+        // Guest FEE_RATE=1000 → fee = molecule_len + 4 (serialized_size_in_block).
+        let required = (tx.data().as_slice().len() as u64).saturating_add(4);
         assert_eq!(
-            caps[0], 200_0000_0000,
-            "process recreate unchanged (guest owns fee)"
+            caps[0],
+            200_0000_0000 - required,
+            "process recreate pays fee for molecule size after cell_deps merge"
         );
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refunds_use_the_configured_cid_fee_mode() {
         use crate::helpers::intention_cell_with_lock;
         use cid_backend_core::{fee_for_size, tx_size_in_block, CidLockIdentity};
@@ -134,6 +140,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn unaffordable_filter_refund_does_not_suppress_an_affordable_refund() {
         use cid_backend_core::DEFAULT_FEE_RATE;
         use cid_protocol::XUDT_CODE_HASH;
@@ -182,6 +189,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn refund_fee_unaffordable_does_not_isolate_or_cache_reject() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 
@@ -220,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn below_min_filter_refund_refreshes_its_verdict_after_drop() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 
@@ -293,6 +302,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refund_dry_run_reject_does_not_isolate_or_repeat_dry_run() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 

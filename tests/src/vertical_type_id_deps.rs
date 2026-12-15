@@ -304,6 +304,7 @@ mod tests {
 
     #[test]
     fn unregistered_process_type_hash_intention_is_skipped() {
+        // Per-process scan: worker for process 1 never sees Intentions bound to 99.
         let rpc = FakeRpc::new();
         let unknown = process_type_hash(99);
         let intent = intention_cell(1, unknown, 100_0000_0000);
@@ -313,10 +314,10 @@ mod tests {
         let mut loop_ =
             loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), default_loop_config(), 1);
         let report = loop_.tick();
-        assert_eq!(report.scanned, 1);
+        assert_eq!(report.scanned, 0);
         assert_eq!(report.submitted, 0, "{:?}", report.last_error);
-        assert!(report.skipped >= 1);
         assert!(loop_.rpc().submitted().is_empty());
+        assert!(loop_.rpc().has_cell(&intent.out_point));
         assert!(!loop_
             .state()
             .submit

@@ -10,7 +10,9 @@ members = [
 ckb-types = "0.119"
 log = "0.4"
 tracing = "0.1"
-cid-process-executor = { git = "https://github.com/ashuralyk/ckb-common-intention-dispatcher", rev = "b2d01e0a5a9760c8ee627633365aa98dd7a99859" }
-cid-protocol = { git = "https://github.com/ashuralyk/ckb-common-intention-dispatcher", rev = "b2d01e0a5a9760c8ee627633365aa98dd7a99859" }
-cid-intention-filter = { git = "https://github.com/ashuralyk/ckb-common-intention-dispatcher", rev = "b2d01e0a5a9760c8ee627633365aa98dd7a99859" }
-cid-process-example-policy = { git = "https://github.com/ashuralyk/ckb-common-intention-dispatcher", rev = "b2d01e0a5a9760c8ee627633365aa98dd7a99859" }
+# Engine SSRI lives in CKBCID/ckb-common-intention-dispatcher (not crates.io).
+# Pin: feat engine serde_molecule codec (new_context/batch/handle/assemble).
+cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "66f3ecc3ea8517568ba7674a2273c919c9b7692e" }
+cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "66f3ecc3ea8517568ba7674a2273c919c9b7692e" }
+cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "66f3ecc3ea8517568ba7674a2273c919c9b7692e" }
+cid-process-example-policy = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "66f3ecc3ea8517568ba7674a2273c919c9b7692e" }

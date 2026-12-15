@@ -1,6 +1,7 @@
 pub mod assemble;
 pub mod code_deps;
 pub mod digest_loop;
+mod engine_tick;
 pub mod fee;
 pub mod host_query;
 pub mod process;
@@ -49,12 +50,12 @@ pub use registry::{
 };
 pub use rpc::{out_point_key, script_hash32, LiveCell, Rpc, RpcError, TxStatus};
 pub use scan::{
-    bucket_by_process_type_hash, decode_cells, scan_intentions, scan_intentions_multi,
-    ScannedIntention,
+    bucket_by_process_type_hash, decode_cells, scan_intentions, scan_intentions_for_process,
+    scan_intentions_multi, IntentionFeed, ScannedIntention,
 };
 pub use ssri::{
-    build_batch_draft, draft_cell_deps_for_batch, draft_cells_for_batch, map_executor_error,
-    EmbeddedSsri, SsriError, SsriHost, UNSUPPORTED_FUNDING_LOCK,
+    draft_cell_deps_for_batch, draft_cells_for_feed, map_executor_error, EmbeddedSsri, SsriError,
+    SsriHost, UNSUPPORTED_FUNDING_LOCK,
 };
 pub use submit::{combo_fingerprint, execution_code_key, submit_execution, PendingTx, SubmitState};
 pub use type_id::{

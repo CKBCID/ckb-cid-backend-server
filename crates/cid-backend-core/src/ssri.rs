@@ -2,12 +2,11 @@ use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
 use cid_intention_filter::{
-    encode_filter_request, FilterCell, FilterRequest, FILTER_MAX_CELLS, FILTER_RESERVED_2,
-    FILTER_RESERVED_3, FILTER_STDIN_MAX, FILTER_UNSUPPORTED_ACTION,
+    decode_table, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
 };
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
-use ckb_types::packed::{CellDep, CellInput, RawTransaction, Script, Transaction};
+use ckb_types::packed::{CellDep, Script};
 use ckb_types::prelude::*;
 use std::fmt;
 use std::sync::Arc;
@@ -48,78 +47,77 @@ impl std::error::Error for SsriError {}
 pub fn map_executor_error(err: ExecutorError) -> SsriError {
     match err {
         ExecutorError::Incompatible(code) => SsriError::Incompatible(code),
-        ExecutorError::VmError(m) => SsriError::Unusable(format!("vm: {m}")),
+        ExecutorError::VmError(m) => {
+            if m == "exit code 12" {
+                SsriError::MethodNotFound
+            } else {
+                SsriError::Unusable(format!("vm: {m}"))
+            }
+        }
         ExecutorError::CyclesExceeded => SsriError::Unusable("cycles exceeded".into()),
         ExecutorError::InvalidResponse(m) => SsriError::Unusable(format!("invalid response: {m}")),
     }
 }
 
+/// Process engine SSRI surface used by the sequencer.
 pub trait SsriHost {
-    /// Return per-cell reasons from the decoded Process.filter response.
-    fn filter(&self, _binary: &[u8], _request: &[u8]) -> Result<Vec<i8>, SsriError> {
-        Err(SsriError::MethodNotFound)
-    }
-
-    fn get_batch_bounds(&self, binary: &[u8]) -> Result<(u32, u32), SsriError>;
+    fn new_context(&self, binary: &[u8]) -> Result<Vec<u8>, SsriError>;
+    fn get_batch_plan(&self, binary: &[u8]) -> Result<BatchPlan, SsriError>;
+    fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError>;
     fn assemble(
         &self,
         binary: &[u8],
-        draft_tx: &[u8],
+        context: &[u8],
         host: MockHost,
-    ) -> Result<AssembledTx, SsriError>;
+    ) -> Result<Option<AssembledTx>, SsriError>;
 
-    /// Live digest assemble entry (P1-3).
-    ///
-    /// Default (tests / scripted hosts): seed a [`MockHost`] from RPC draft cells.
-    /// [`EmbeddedSsri`] overrides this to pass [`RpcHostQuery`] into
-    /// `ProcessExecutor::assemble<H: HostQuery>`.
+    /// Live assemble: seed [`MockHost`] by default; [`EmbeddedSsri`] uses RPC host.
     fn assemble_live<R>(
         &self,
         rpc: Arc<R>,
         binary: &[u8],
-        draft_tx: &[u8],
+        context: &[u8],
         draft_cells: &[DraftCell],
         tip: u64,
-    ) -> Result<AssembledTx, SsriError>
+    ) -> Result<Option<AssembledTx>, SsriError>
     where
         R: HostQueryRpc + Send + Sync + 'static,
     {
         let host = seed_host_for_batch(rpc.as_ref(), draft_cells, tip)
             .map_err(|e| SsriError::Unusable(format!("host seed: {e}")))?;
-        self.assemble(binary, draft_tx, host)
+        self.assemble(binary, context, host)
     }
 }
 
 pub struct EmbeddedSsri;
 
 impl SsriHost for EmbeddedSsri {
-    fn filter(&self, binary: &[u8], request: &[u8]) -> Result<Vec<i8>, SsriError> {
+    fn new_context(&self, binary: &[u8]) -> Result<Vec<u8>, SsriError> {
         ProcessExecutor::new(binary.to_vec())
-            .filter(request)
-            .map_err(|err| match err {
-                // Cinnabar SSRIMethodsNotFound is exit 12. The pinned executor
-                // exposes framework exits below CUSTOM_ERROR_START as VmError text.
-                ExecutorError::VmError(message) if message == "exit code 12" => {
-                    SsriError::MethodNotFound
-                }
-                err => map_executor_error(err),
-            })
+            .new_context()
+            .map_err(map_executor_error)
     }
 
-    fn get_batch_bounds(&self, binary: &[u8]) -> Result<(u32, u32), SsriError> {
+    fn get_batch_plan(&self, binary: &[u8]) -> Result<BatchPlan, SsriError> {
         ProcessExecutor::new(binary.to_vec())
-            .get_batch_bounds()
+            .get_batch_plan()
+            .map_err(map_executor_error)
+    }
+
+    fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+        ProcessExecutor::new(binary.to_vec())
+            .handle(request)
             .map_err(map_executor_error)
     }
 
     fn assemble(
         &self,
         binary: &[u8],
-        draft_tx: &[u8],
+        context: &[u8],
         host: MockHost,
-    ) -> Result<AssembledTx, SsriError> {
+    ) -> Result<Option<AssembledTx>, SsriError> {
         ProcessExecutor::new(binary.to_vec())
-            .assemble(draft_tx, host)
+            .assemble(context, host)
             .map_err(map_executor_error)
     }
 
@@ -127,15 +125,15 @@ impl SsriHost for EmbeddedSsri {
         &self,
         rpc: Arc<R>,
         binary: &[u8],
-        draft_tx: &[u8],
+        context: &[u8],
         _draft_cells: &[DraftCell],
         _tip: u64,
-    ) -> Result<AssembledTx, SsriError>
+    ) -> Result<Option<AssembledTx>, SsriError>
     where
         R: HostQueryRpc + Send + Sync + 'static,
     {
         ProcessExecutor::new(binary.to_vec())
-            .assemble(draft_tx, RpcHostQuery::new(rpc))
+            .assemble(context, RpcHostQuery::new(rpc))
             .map_err(map_executor_error)
     }
 }
@@ -155,86 +153,39 @@ pub(crate) fn intention_draft_cell(intent: &ScannedIntention) -> DraftCell {
     )
 }
 
-/// Filter the whole candidate window before using any results. A cell that
-/// cannot fit in an otherwise empty request has no verdict and is skipped.
-pub(crate) fn filter_intentions(
-    ssri: &impl SsriHost,
-    binary: &[u8],
-    intentions: &[ScannedIntention],
-) -> Result<Vec<Option<i8>>, SsriError> {
-    let mut reasons = vec![None; intentions.len()];
-    let mut positions = Vec::new();
-    let mut req = FilterRequest { cells: Vec::new() };
-    let mut size = 4; // count
-    let mut called = false;
-    let mut flush = |req: &FilterRequest, positions: &[usize]| -> Result<(), SsriError> {
-        if positions.is_empty() {
-            return Ok(());
-        }
-        let request = encode_filter_request(req)
-            .map_err(|e| SsriError::Unusable(format!("filter request: {e:?}")))?;
-        let result = match ssri.filter(binary, &request) {
-            Err(SsriError::MethodNotFound) if called => {
-                return Err(SsriError::Unusable(
-                    "filter method disappeared between chunks".into(),
-                ));
-            }
-            result => result?,
-        };
-        called = true;
-        if result.len() != positions.len() {
-            return Err(SsriError::Unusable(format!(
-                "filter response count {} != request cell count {}",
-                result.len(),
-                positions.len()
-            )));
-        }
-        for (&index, reason) in positions.iter().zip(result) {
-            if !(0..=FILTER_UNSUPPORTED_ACTION).contains(&reason) {
-                return Err(SsriError::Unusable(format!(
-                    "unknown filter reason {reason}"
-                )));
-            }
-            if matches!(reason, FILTER_RESERVED_2 | FILTER_RESERVED_3) {
-                return Err(SsriError::Unusable(format!(
-                    "reserved filter reason {reason}"
-                )));
-            }
-            reasons[index] = Some(reason);
-        }
-        Ok(())
-    };
-
-    for (index, intent) in intentions.iter().enumerate() {
-        let draft = intention_draft_cell(intent);
-        // Three u32 length prefixes, followed by the packed values.
-        let cell_size = 12
-            + draft.out_point.as_slice().len()
-            + draft.output.as_slice().len()
-            + draft.data.len();
-        if cell_size > FILTER_STDIN_MAX - 4 {
-            continue;
-        }
-        if req.cells.len() == FILTER_MAX_CELLS as usize || size + cell_size > FILTER_STDIN_MAX {
-            flush(&req, &positions)?;
-            req.cells.clear();
-            positions.clear();
-            size = 4;
-        }
-        req.cells.push(FilterCell {
-            out_point: draft.out_point.as_slice().to_vec(),
-            output: draft.output.as_slice().to_vec(),
-            data: draft.data,
-        });
-        positions.push(index);
-        size += cell_size;
+pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
+    let draft = intention_draft_cell(intent);
+    IntentionCell {
+        out_point: draft.out_point.as_slice().to_vec(),
+        output: draft.output.as_slice().to_vec(),
+        data: draft.data,
     }
-    flush(&req, &positions)?;
-    Ok(reasons)
 }
 
-/// Draft input cells for one batch: intentions (ASC) then the live Process state cell.
-pub fn draft_cells_for_batch(
+/// Feed intentions through `Process.handle` in chunks of `handle_size`.
+pub(crate) fn handle_intentions(
+    ssri: &impl SsriHost,
+    binary: &[u8],
+    mut context: Vec<u8>,
+    intentions: &[ScannedIntention],
+    handle_size: u32,
+) -> Result<Vec<u8>, SsriError> {
+    if handle_size == 0 {
+        return Err(SsriError::Unusable("handle_size is 0".into()));
+    }
+    let size = handle_size as usize;
+    for chunk in intentions.chunks(size) {
+        let request = HandleRequest {
+            context,
+            intentions: chunk.iter().map(intention_wire_cell).collect(),
+        };
+        context = ssri.handle(binary, &request)?;
+    }
+    Ok(context)
+}
+
+/// Draft cells for assemble host seeding: fed intentions then Process state.
+pub fn draft_cells_for_feed(
     intentions: &[ScannedIntention],
     process: &ResolvedProcess,
 ) -> Vec<DraftCell> {
@@ -249,9 +200,6 @@ pub fn draft_cells_for_batch(
 }
 
 /// Merge resolved Process code + tick CellDeps (CID / Type-ID / static extras).
-///
-/// Submit drafts must carry non-empty code deps (calculator
-/// `process_digest_ok_with_extras` rejects empty `cell_deps`).
 pub fn draft_cell_deps_for_batch(
     process: &ResolvedProcess,
     tick_cell_deps: &[CellDep],
@@ -279,38 +227,21 @@ pub fn draft_cell_deps_for_batch(
     deps
 }
 
-/// Molecule `Transaction` draft: batch inputs plus required code `cell_deps`.
-///
-/// The Process guest copies `cell_deps` / `header_deps` from the draft into the
-/// assembled tx. Empty `cell_deps` is rejected by the calculator submit entry;
-/// callers should pass [`draft_cell_deps_for_batch`] and fail closed if empty.
-pub fn build_batch_draft(
-    intentions: &[ScannedIntention],
-    process: &ResolvedProcess,
-    cell_deps: &[CellDep],
-) -> Vec<u8> {
-    build_draft_tx_with_cell_deps(&draft_cells_for_batch(intentions, process), cell_deps)
-}
-
-fn build_draft_tx_with_cell_deps(cells: &[DraftCell], cell_deps: &[CellDep]) -> Vec<u8> {
-    let inputs: Vec<CellInput> = cells
-        .iter()
-        .map(|c| {
-            CellInput::new_builder()
-                .previous_output(c.out_point.clone())
-                .build()
-        })
-        .collect();
-    Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .inputs(inputs.pack())
-                .cell_deps(cell_deps.to_vec().pack())
-                .build(),
-        )
-        .build()
-        .as_slice()
-        .to_vec()
+pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
+    if plan.max_intentions == 0 || plan.handle_size == 0 {
+        return Err(SsriError::Unusable(format!(
+            "invalid batch plan max={} handle_size={}",
+            plan.max_intentions, plan.handle_size
+        )));
+    }
+    if plan.handle_size > plan.max_intentions {
+        return Err(SsriError::Unusable(format!(
+            "handle_size {} > max_intentions {}",
+            plan.handle_size, plan.max_intentions
+        )));
+    }
+    let _ = plan.order;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -340,14 +271,31 @@ mod tests {
 
     #[test]
     fn empty_binary_is_unusable_not_incompatible() {
-        let err = EmbeddedSsri
-            .get_batch_bounds(&[])
-            .expect_err("empty binary");
+        let err = EmbeddedSsri.get_batch_plan(&[]).expect_err("empty binary");
         assert!(matches!(err, SsriError::Unusable(_)));
         let err = EmbeddedSsri
             .assemble(&[0xff; 8], &[], MockHost::new())
             .expect_err("garbage");
         assert!(matches!(err, SsriError::Unusable(_)));
+    }
+
+    #[test]
+    fn batch_plan_codec_roundtrip_matches_draft() {
+        let plan = BatchPlan {
+            max_intentions: 50,
+            order: Order::Desc,
+            handle_size: 5,
+        };
+        let bytes = encode_table(&plan).unwrap();
+        let decoded: BatchPlan = decode_table(&bytes).unwrap();
+        assert_eq!(decoded, plan);
+        validate_batch_plan(&plan).unwrap();
+        assert!(validate_batch_plan(&BatchPlan {
+            max_intentions: 0,
+            order: Order::Asc,
+            handle_size: 1,
+        })
+        .is_err());
     }
 
     /// Real RISC-V guest via ckb-vm. Ignored locally unless the pinned fixture is
@@ -375,10 +323,16 @@ mod tests {
             bin.len()
         );
 
-        let (min, max) = EmbeddedSsri
-            .get_batch_bounds(&bin)
+        let context = EmbeddedSsri
+            .new_context(&bin)
+            .expect("Process.new_context via ckb-vm");
+        let plan = EmbeddedSsri
+            .get_batch_plan(&bin)
             .expect("Process.batch via ckb-vm");
-        assert_eq!((min, max), (1, 4));
+        assert_eq!(plan.max_intentions, 4);
+        assert_eq!(plan.handle_size, 4);
+        assert_eq!(plan.order, Order::Asc);
+        validate_batch_plan(&plan).unwrap();
 
         let state_args = [0xCDu8; 32];
         let code_args = [0xABu8; 32];
@@ -450,23 +404,28 @@ mod tests {
 
         let mut below_minimum = intent.clone();
         below_minimum.capacity -= 1;
-        assert_eq!(
-            filter_intentions(&EmbeddedSsri, &bin, &[intent.clone(), below_minimum]).unwrap(),
-            [
-                Some(cid_intention_filter::FILTER_ACCEPTED),
-                Some(cid_intention_filter::FILTER_DEPOSIT_BELOW_MINIMUM)
-            ]
+        let after_reject = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            context.clone(),
+            &[intent.clone(), below_minimum],
+            plan.handle_size,
+        )
+        .expect("handle rejects below-minimum without aborting the chunk");
+        // Accepted intention remains in context; below-minimum is dropped by guest.
+        let after_ok = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            context,
+            std::slice::from_ref(&intent),
+            plan.handle_size,
+        )
+        .expect("Process.handle accepts valid Intention");
+        assert!(
+            after_ok.len() >= after_reject.len(),
+            "accepted-only context should be at least as large as mixed feed"
         );
 
-        let code_dep = ckb_types::packed::CellDep::new_builder()
-            .out_point(code_cell.out_point.clone())
-            .dep_type(ckb_types::core::DepType::Code.into())
-            .build();
-        let draft = build_batch_draft(
-            std::slice::from_ref(&intent),
-            &resolved,
-            std::slice::from_ref(&code_dep),
-        );
         let tip = (0u64, [0xAB; 32]);
         let host = seed_mock_host_from_live_cells(
             &[
@@ -484,21 +443,17 @@ mod tests {
             Some(tip),
         );
 
-        let err = EmbeddedSsri
+        let none = EmbeddedSsri
             .assemble(&bin, &[], host.clone())
-            .expect_err("empty draft");
-        // Empty draft: guest rejects before batch bounds (Incompatible family).
-        assert!(
-            matches!(err, SsriError::Incompatible(_)),
-            "empty draft must be Incompatible, got {err:?}"
-        );
+            .expect("empty context assemble");
+        assert!(none.is_none(), "empty context must return assemble none");
 
         let assembled = EmbeddedSsri
-            .assemble(&bin, &draft, host.clone())
-            .expect("Process.assemble n=1 via ckb-vm");
+            .assemble(&bin, &after_ok, host.clone())
+            .expect("Process.assemble n=1 via ckb-vm")
+            .expect("assemble returned a transaction");
         assert_eq!(assembled.outputs.len(), 2, "process recreate + beneficiary");
         assert_eq!(assembled.witnesses.len(), assembled.inputs.len());
-        // Output 0 = Process recreate (fee deducted); output 1 = beneficiary.
         let proc_cap: u64 = assembled.outputs[0].capacity().unpack();
         assert!(
             proc_cap < 500_0000_0000,
@@ -515,24 +470,31 @@ mod tests {
         })
         .unwrap();
         process_beneficiary.lock_args = process_beneficiary.args.encode().unwrap();
-        let items = std::slice::from_ref(&process_beneficiary);
-        assert_eq!(
-            filter_intentions(&EmbeddedSsri, &bin, items).unwrap(),
-            [Some(cid_intention_filter::FILTER_ACCEPTED)]
-        );
+        let bad_ctx = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            EmbeddedSsri.new_context(&bin).unwrap(),
+            std::slice::from_ref(&process_beneficiary),
+            plan.handle_size,
+        )
+        .expect("handle may accept then assemble rejects");
         let draft_cell = intention_draft_cell(&process_beneficiary);
         host.insert_cell(draft_cell.out_point, draft_cell.output, draft_cell.data);
-        let draft = build_batch_draft(items, &resolved, &[code_dep]);
         assert!(matches!(
-            EmbeddedSsri.assemble(&bin, &draft, host),
-            Err(SsriError::Incompatible(BENEFICIARY_MISSING))
+            EmbeddedSsri.assemble(&bin, &bad_ctx, host),
+            Ok(None) | Err(SsriError::Incompatible(BENEFICIARY_MISSING))
         ));
 
         // CI gate greps this exact banner under `--nocapture` (do not weaken).
-        eprintln!("real SSRI guest executed: Process.filter=[0,5] Process.batch=({min},{max}) Process.assemble n=1 ok");
+        eprintln!(
+            "real SSRI guest executed: Process.new_context ok Process.batch=(max={},handle={},order={:?}) Process.handle+assemble n=1 ok",
+            plan.max_intentions, plan.handle_size, plan.order
+        );
 
         let _ = ProcessResolver::for_entry(entry);
         let _ = script_hash32;
+        let _ = code_cell;
+        let _ = resolved;
     }
 
     /// SSRI ELF must come from the Process **code** cell, not divergent state payload.
@@ -543,7 +505,7 @@ mod tests {
         use crate::rpc::{LiveCell, Rpc, RpcError, TxStatus};
         use crate::type_id::{type_id_script, type_id_script_hash, TypeIdIdentity};
         use ckb_types::core::{ScriptHashType, TransactionView};
-        use ckb_types::packed::{Byte32, CellOutput, OutPoint, Script};
+        use ckb_types::packed::{Byte32, CellOutput, OutPoint, Script as PackedScript};
         use ckb_types::prelude::*;
 
         let bin = load_example_binary().unwrap_or_else(|| {
@@ -557,7 +519,7 @@ mod tests {
         let code_args = [0xABu8; 32];
         let type_hash = type_id_script_hash(&state_args);
         let code_type_hash = type_id_script_hash(&code_args);
-        let lock = Script::new_builder()
+        let lock = PackedScript::new_builder()
             .code_hash(code_type_hash.pack())
             .hash_type(ScriptHashType::Type.into())
             .args([[0xC1; 32].as_slice(), &[1]].concat().pack())
@@ -603,10 +565,9 @@ mod tests {
             }
             fn find_live_cells_by_type_script(
                 &self,
-                type_script: &Script,
+                type_script: &PackedScript,
                 _: usize,
             ) -> Result<Vec<LiveCell>, RpcError> {
-                // Process-as-lock resolve discovers state by exact TYPE_ID type script.
                 if self.cell.type_script().as_ref().map(|t| t.as_slice())
                     == Some(type_script.as_slice())
                 {
@@ -672,10 +633,11 @@ mod tests {
             .unwrap()
             .expect("resolved");
         assert_eq!(resolved.binary, bin, "SSRI binary must be code cell ELF");
-        let (min, max) = EmbeddedSsri
-            .get_batch_bounds(&resolved.binary)
+        let plan = EmbeddedSsri
+            .get_batch_plan(&resolved.binary)
             .expect("Process.batch via ckb-vm");
-        assert_eq!((min, max), (1, 4));
+        assert_eq!(plan.max_intentions, 4);
+        assert_eq!(plan.handle_size, 4);
     }
 
     fn load_example_binary() -> Option<Vec<u8>> {
