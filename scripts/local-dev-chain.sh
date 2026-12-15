@@ -5,7 +5,7 @@
 #
 # Pins:
 #   CKB           v0.119.0  (matches workspace ckb-types 0.119)
-#   dispatcher    74d464f29c5a193c443b75bc832184942560fee7
+#   dispatcher    66f3ecc3ea8517568ba7674a2273c919c9b7692e
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +13,7 @@ CKB_VERSION="${CKB_VERSION:-v0.119.0}"
 CKB_DIR="${CKB_DIR:-$ROOT/.local-ckb}"
 DATA_DIR="${CKB_DATA_DIR:-$CKB_DIR/dev}"
 RPC_URL="${CID_CKB_RPC_URL:-http://127.0.0.1:8114}"
-PIN="${CID_DISPATCHER_REV:-74d464f29c5a193c443b75bc832184942560fee7}"
+PIN="${CID_DISPATCHER_REV:-66f3ecc3ea8517568ba7674a2273c919c9b7692e}"
 CLANG="${CLANG:-clang-18}"
 BOUNDED_REFUNDS="${CID_LOCAL_CHAIN_BOUNDED_REFUNDS:-0}"
 
