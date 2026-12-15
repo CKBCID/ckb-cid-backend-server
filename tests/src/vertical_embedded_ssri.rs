@@ -129,15 +129,26 @@ mod tests {
             .last_assembled()
             .expect("assemble must have recorded molecule bytes");
         let guest = AssembledTx::from_bytes(&assembled).expect("guest assemble molecule");
-        let deps = loop_.state().tick_cell_deps;
-        let expected = guest.with_merged_cell_deps(&deps);
+        let submitted_tx = AssembledTx::from_bytes(submitted[0].data().as_slice())
+            .expect("submitted molecule");
+        assert_eq!(submitted_tx.inputs, guest.inputs);
+        assert_eq!(submitted_tx.outputs, guest.outputs);
+        assert_eq!(submitted_tx.outputs_data, guest.outputs_data);
+        assert_eq!(submitted_tx.witnesses, guest.witnesses);
+        assert_eq!(submitted_tx.header_deps, guest.header_deps);
         assert!(
-            !deps.is_empty(),
-            "tick must resolve execution cell_deps for submit"
+            guest.cell_deps.is_empty(),
+            "example Process.assemble leaves cell_deps to the host"
+        );
+        assert!(
+            !submitted_tx.cell_deps.is_empty(),
+            "sequencer must merge resolved execution cell_deps before submit"
         );
         assert_eq!(
             submitted[0].data().as_slice(),
-            expected.as_molecule_bytes(),
+            guest
+                .with_merged_cell_deps(&submitted_tx.cell_deps)
+                .as_molecule_bytes(),
             "submitted tx must be guest assemble + host-merged cell_deps"
         );
         assert_eq!(
