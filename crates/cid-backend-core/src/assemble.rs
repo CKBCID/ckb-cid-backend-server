@@ -154,12 +154,15 @@ pub fn validate_assembled_tx(
     Ok(())
 }
 
-/// After host-side `cell_deps` merge, top up Process recreate fee so the final
-/// molecule size still meets the guest fee rate. Capacity is fixed-width, so
-/// adjusting recreate capacity does not change molecule length again.
+/// After host-side `cell_deps` merge, set Process recreate so
+/// `process_cap - recreate == fee_from_tx_molecule_len(final_molecule)`.
+/// Capacity is fixed-width, so one adjust pass is length-stable.
 ///
-/// Keeps the current merge behavior; does not decide whether host or guest
-/// "owns" cell_deps — only corrects underpayment introduced by the merge.
+/// Idempotent: if recreate already pays at least the final-size fee (e.g. a
+/// host that already applied the same correction), this is a no-op — it never
+/// raises capacity or double-subtracts. The dispatcher calculator applies the
+/// same post-merge rule on its path; the example guest still sizes fee before
+/// deps, so the sequencer must keep this adjust after merge.
 pub fn adjust_fee_after_merged_cell_deps(
     assembled: &AssembledTx,
     process: &ResolvedProcess,
@@ -209,10 +212,9 @@ pub fn adjust_fee_after_merged_cell_deps(
     if already_paid >= required {
         return Ok(assembled.clone());
     }
-    let need = required - already_paid;
-    let new_cap = recreate_cap.checked_sub(need).ok_or_else(|| {
+    let new_cap = process_cap.checked_sub(required).ok_or_else(|| {
         AssembleError::InvalidAssembled(format!(
-            "fee after cell_deps merge underflows recreate (need {need}, have {recreate_cap})"
+            "fee after cell_deps merge underflows recreate (need {required}, process {process_cap})"
         ))
     })?;
     if new_cap < min_cap {
@@ -223,9 +225,13 @@ pub fn adjust_fee_after_merged_cell_deps(
 
     let mut outputs = assembled.outputs.clone();
     outputs[idx] = with_capacity(&outputs[idx], new_cap);
+    let version = Transaction::from_slice(assembled.as_molecule_bytes())
+        .map(|tx| tx.raw().version())
+        .unwrap_or_default();
     let tx = Transaction::new_builder()
         .raw(
             RawTransaction::new_builder()
+                .version(version)
                 .inputs(assembled.inputs.clone().pack())
                 .outputs(outputs.pack())
                 .outputs_data(

@@ -1,6 +1,6 @@
 //! End-to-end worker tick with the real example Process (EmbeddedSsri / ckb-vm):
-//! submitted tx bytes equal guest `Process.assemble` output with host-merged
-//! execution `cell_deps` (backend does not rewrite witnesses).
+//! submit = guest `Process.assemble` + host-merged execution `cell_deps` +
+//! post-merge Process recreate fee top-up (witnesses unchanged).
 
 #[cfg(test)]
 mod tests {
@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_ssri_worker_submits_byte_identical_full_tx() {
+    fn embedded_ssri_worker_submits_merged_deps_with_fee_top_up() {
         let Some(bin) = load_example_binary() else {
             eprintln!("cid_process_example missing; skipping embedded SSRI e2e");
             return;
@@ -132,7 +132,6 @@ mod tests {
         let submitted_tx =
             AssembledTx::from_bytes(submitted[0].data().as_slice()).expect("submitted molecule");
         assert_eq!(submitted_tx.inputs, guest.inputs);
-        assert_eq!(submitted_tx.outputs, guest.outputs);
         assert_eq!(submitted_tx.outputs_data, guest.outputs_data);
         assert_eq!(submitted_tx.witnesses, guest.witnesses);
         assert_eq!(submitted_tx.header_deps, guest.header_deps);
@@ -144,23 +143,46 @@ mod tests {
             !submitted_tx.cell_deps.is_empty(),
             "sequencer must merge resolved execution cell_deps before submit"
         );
+        let merged = guest.with_merged_cell_deps(&submitted_tx.cell_deps);
+        assert_eq!(submitted_tx.cell_deps, merged.cell_deps);
         assert_eq!(
-            submitted[0].data().as_slice(),
-            guest
-                .with_merged_cell_deps(&submitted_tx.cell_deps)
-                .as_molecule_bytes(),
-            "submitted tx must be guest assemble + host-merged cell_deps"
+            submitted[0].data().as_slice().len(),
+            merged.as_molecule_bytes().len(),
+            "fee adjust is capacity-only; molecule length stays post-merge size"
         );
+        // Recreate capacity is topped up for final molecule size (guest sized
+        // fee before deps). Other outputs stay guest-identical.
+        assert_eq!(submitted_tx.outputs.len(), merged.outputs.len());
+        for (i, (got, base)) in submitted_tx
+            .outputs
+            .iter()
+            .zip(merged.outputs.iter())
+            .enumerate()
+        {
+            assert_eq!(got.lock(), base.lock(), "output {i} lock");
+            assert_eq!(got.type_(), base.type_(), "output {i} type");
+            let got_cap: u64 = got.capacity().unpack();
+            let base_cap: u64 = base.capacity().unpack();
+            if i == 0 {
+                assert!(
+                    got_cap <= base_cap,
+                    "process recreate may drop after post-merge fee top-up"
+                );
+            } else {
+                assert_eq!(got_cap, base_cap, "non-process output {i} capacity");
+            }
+        }
         assert_eq!(
             submitted[0].witnesses().len(),
             submitted[0].inputs().len(),
             "one witness per input; backend fills nothing"
         );
-        // Guest-owned fee: process recreate capacity < input capacity.
         let proc_out_cap: u64 = submitted[0].outputs().get(0).unwrap().capacity().unpack();
-        assert!(
-            proc_out_cap < 500_0000_0000,
-            "Process must deduct floor((len+4)*1000/1000) fee from recreate"
+        let required = (submitted[0].data().as_slice().len() as u64).saturating_add(4);
+        assert_eq!(
+            500_0000_0000 - proc_out_cap,
+            required,
+            "recreate must pay final-size fee after cell_deps merge"
         );
     }
 }
