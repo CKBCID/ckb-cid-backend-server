@@ -5,7 +5,7 @@
 # Pin must match workspace.dependencies cid-process-executor / cid-protocol rev.
 set -euo pipefail
 
-PIN="${CID_DISPATCHER_REV:-b2d01e0a5a9760c8ee627633365aa98dd7a99859}"
+PIN="${CID_DISPATCHER_REV:-3ad717ea13f200d1d26160ee3a20ed2957c1e2d0}"
 CLANG="${CLANG:-clang-18}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${CID_PROCESS_EXAMPLE_PATH:-$ROOT/tests/fixtures/cid_process_example}"
@@ -15,7 +15,7 @@ CLEANUP=""
 if [ -z "$SRC" ]; then
   SRC="$(mktemp -d "${TMPDIR:-/tmp}/cid-dispatcher.XXXXXX")"
   CLEANUP="$SRC"
-  git clone --depth 1 https://github.com/ashuralyk/ckb-common-intention-dispatcher "$SRC"
+  git clone --depth 1 https://github.com/CKBCID/ckb-common-intention-dispatcher "$SRC"
   git -C "$SRC" fetch --depth 1 origin "$PIN"
   git -C "$SRC" checkout --detach "$PIN"
 fi

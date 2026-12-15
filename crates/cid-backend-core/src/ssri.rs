@@ -299,4 +299,363 @@ mod tests {
         })
         .is_err());
     }
+
+    /// Real RISC-V guest via ckb-vm. Ignored locally unless the pinned fixture is
+    /// present *and* the test is selected (`--ignored` / `--include-ignored`).
+    #[ignore = "requires pinned cid_process_example RISC-V guest; CI builds it; see tests/fixtures/README.md"]
+    #[test]
+    fn real_example_binary_batch_bounds_and_assemble() {
+        use crate::host_query::seed_mock_host_from_live_cells;
+        use crate::process::{ProcessEntry, ProcessResolver, ResolvedProcess};
+        use crate::rpc::{script_hash32, LiveCell};
+        use crate::type_id::{type_id_script, type_id_script_hash, TypeIdIdentity};
+        use cid_protocol::{CidArgs, Payload, Script as CidScript};
+        use ckb_types::core::ScriptHashType;
+        use ckb_types::packed::{Byte32, CellOutput, OutPoint};
+
+        let bin = load_example_binary().unwrap_or_else(|| {
+            panic!(
+                "cid_process_example missing while the real SSRI guest test was selected. \
+                 See tests/fixtures/README.md."
+            );
+        });
+        assert!(
+            bin.len() >= 4 && bin[0] == 0x7f && &bin[1..4] == b"ELF",
+            "cid_process_example must be a RISC-V ELF (got {} bytes)",
+            bin.len()
+        );
+
+        let context = EmbeddedSsri
+            .new_context(&bin)
+            .expect("Process.new_context via ckb-vm");
+        let plan = EmbeddedSsri
+            .get_batch_plan(&bin)
+            .expect("Process.batch via ckb-vm");
+        assert_eq!(plan.max_intentions, 4);
+        assert_eq!(plan.handle_size, 4);
+        assert_eq!(plan.order, Order::Asc);
+        validate_batch_plan(&plan).unwrap();
+
+        let state_args = [0xCDu8; 32];
+        let code_args = [0xABu8; 32];
+        let type_hash = type_id_script_hash(&state_args);
+        let code_hash = type_id_script_hash(&code_args);
+        let lock = Script::new_builder()
+            .code_hash(code_hash.pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args([[0xC1; 32].as_slice(), &[1]].concat().pack())
+            .build();
+        let state_type = type_id_script(&state_args);
+        let state_out = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x77; 32]).unwrap())
+            .index(0u32.pack())
+            .build();
+        let state = LiveCell {
+            out_point: state_out.clone(),
+            output: CellOutput::new_builder()
+                .capacity(500_0000_0000u64.pack())
+                .lock(lock)
+                .type_(Some(state_type).pack())
+                .build(),
+            data: vec![],
+        };
+        let code_out = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x42; 32]).unwrap())
+            .index(0u32.pack())
+            .build();
+        let code_cell = LiveCell {
+            out_point: code_out,
+            output: state.output.clone(),
+            data: bin.clone(),
+        };
+        let entry = ProcessEntry {
+            identity_type_hash: type_hash,
+            identity: TypeIdIdentity::new(state_args),
+            code: TypeIdIdentity::new(code_args),
+            ssri_elf_path: None,
+        };
+        let resolved = ResolvedProcess {
+            type_hash,
+            live_cell: state,
+            binary: bin.clone(),
+            code_cell: Some(code_cell.clone()),
+        };
+
+        let user = CidScript {
+            code_hash: [0x42; 32],
+            hash_type: 1,
+            args: vec![0xEE],
+        };
+        let payload = Payload::from_script(&user).unwrap();
+        let args = CidArgs::new(type_hash, user, payload);
+        let lock_args = args.encode().unwrap();
+        let intent_out = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x10; 32]).unwrap())
+            .index(0u32.pack())
+            .build();
+        let intent = ScannedIntention {
+            out_point: intent_out.clone(),
+            capacity: 600_0000_0000,
+            type_script: None,
+            data: vec![],
+            lock_args,
+            args,
+            lock_code_hash: [0xC1; 32],
+            lock_hash_type: ScriptHashType::Type,
+        };
+
+        let mut below_minimum = intent.clone();
+        below_minimum.capacity -= 1;
+        let after_reject = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            context.clone(),
+            &[intent.clone(), below_minimum],
+            plan.handle_size,
+        )
+        .expect("handle rejects below-minimum without aborting the chunk");
+        // Accepted intention remains in context; below-minimum is dropped by guest.
+        let after_ok = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            context,
+            std::slice::from_ref(&intent),
+            plan.handle_size,
+        )
+        .expect("Process.handle accepts valid Intention");
+        assert!(
+            after_ok.len() >= after_reject.len(),
+            "accepted-only context should be at least as large as mixed feed"
+        );
+
+        let tip = (0u64, [0xAB; 32]);
+        let host = seed_mock_host_from_live_cells(
+            &[
+                (
+                    intent_out,
+                    intention_draft_cell(&intent).output,
+                    intent.data.clone(),
+                ),
+                (
+                    state_out,
+                    resolved.live_cell.output.clone(),
+                    resolved.live_cell.data.clone(),
+                ),
+            ],
+            Some(tip),
+        );
+
+        let none = EmbeddedSsri
+            .assemble(&bin, &[], host.clone())
+            .expect("empty context assemble");
+        assert!(none.is_none(), "empty context must return assemble none");
+
+        let assembled = EmbeddedSsri
+            .assemble(&bin, &after_ok, host.clone())
+            .expect("Process.assemble n=1 via ckb-vm")
+            .expect("assemble returned a transaction");
+        assert_eq!(assembled.outputs.len(), 2, "process recreate + beneficiary");
+        assert_eq!(assembled.witnesses.len(), assembled.inputs.len());
+        let proc_cap: u64 = assembled.outputs[0].capacity().unpack();
+        assert!(
+            proc_cap < 500_0000_0000,
+            "Process fee deducted from recreate"
+        );
+        let ben_cap: u64 = assembled.outputs[1].capacity().unpack();
+        assert_eq!(ben_cap, 600_0000_0000);
+
+        let mut process_beneficiary = intent;
+        process_beneficiary.args.entry.payload = Payload::from_script(&CidScript {
+            code_hash,
+            hash_type: 1,
+            args: vec![],
+        })
+        .unwrap();
+        process_beneficiary.lock_args = process_beneficiary.args.encode().unwrap();
+        let bad_ctx = handle_intentions(
+            &EmbeddedSsri,
+            &bin,
+            EmbeddedSsri.new_context(&bin).unwrap(),
+            std::slice::from_ref(&process_beneficiary),
+            plan.handle_size,
+        )
+        .expect("handle may accept then assemble rejects");
+        let draft_cell = intention_draft_cell(&process_beneficiary);
+        host.insert_cell(draft_cell.out_point, draft_cell.output, draft_cell.data);
+        assert!(matches!(
+            EmbeddedSsri.assemble(&bin, &bad_ctx, host),
+            Ok(None) | Err(SsriError::Incompatible(BENEFICIARY_MISSING))
+        ));
+
+        // CI gate greps this exact banner under `--nocapture` (do not weaken).
+        eprintln!(
+            "real SSRI guest executed: Process.new_context ok Process.batch=(max={},handle={},order={:?}) Process.handle+assemble n=1 ok",
+            plan.max_intentions, plan.handle_size, plan.order
+        );
+
+        let _ = ProcessResolver::for_entry(entry);
+        let _ = script_hash32;
+        let _ = code_cell;
+        let _ = resolved;
+    }
+
+    /// SSRI ELF must come from the Process **code** cell, not divergent state payload.
+    #[ignore = "requires pinned cid_process_example RISC-V guest; CI builds it; see tests/fixtures/README.md"]
+    #[test]
+    fn real_ssri_guest_binds_to_process_code_cell() {
+        use crate::process::{ProcessEntry, ProcessResolver};
+        use crate::rpc::{LiveCell, Rpc, RpcError, TxStatus};
+        use crate::type_id::{type_id_script, type_id_script_hash, TypeIdIdentity};
+        use ckb_types::core::{ScriptHashType, TransactionView};
+        use ckb_types::packed::{Byte32, CellOutput, OutPoint, Script as PackedScript};
+        use ckb_types::prelude::*;
+
+        let bin = load_example_binary().unwrap_or_else(|| {
+            panic!(
+                "cid_process_example missing while the Process-as-lock bind test was selected. \
+                 See tests/fixtures/README.md."
+            );
+        });
+
+        let state_args = [0xCDu8; 32];
+        let code_args = [0xABu8; 32];
+        let type_hash = type_id_script_hash(&state_args);
+        let code_type_hash = type_id_script_hash(&code_args);
+        let lock = PackedScript::new_builder()
+            .code_hash(code_type_hash.pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args([[0xC1; 32].as_slice(), &[1]].concat().pack())
+            .build();
+        let state_type = type_id_script(&state_args);
+        let state = LiveCell {
+            out_point: OutPoint::new_builder()
+                .tx_hash(Byte32::from_slice(&[0x77; 32]).unwrap())
+                .index(0u32.pack())
+                .build(),
+            output: CellOutput::new_builder()
+                .capacity(500_0000_0000u64.pack())
+                .lock(lock)
+                .type_(Some(state_type).pack())
+                .build(),
+            data: vec![0x7f, b'E', b'L', b'F', 0xDE, 0xAD],
+        };
+        let code = LiveCell {
+            out_point: OutPoint::new_builder()
+                .tx_hash(Byte32::from_slice(&[0x42; 32]).unwrap())
+                .index(0u32.pack())
+                .build(),
+            output: state.output.clone(),
+            data: bin.clone(),
+        };
+
+        struct OneProcess {
+            cell: LiveCell,
+        }
+        impl Rpc for OneProcess {
+            fn list_live_intentions(
+                &self,
+                _: &[u8; 32],
+                _: ScriptHashType,
+            ) -> Result<Vec<LiveCell>, RpcError> {
+                Ok(vec![])
+            }
+            fn get_live_process_by_type_hash(
+                &self,
+                _: &[u8; 32],
+            ) -> Result<Option<LiveCell>, RpcError> {
+                Ok(Some(self.cell.clone()))
+            }
+            fn find_live_cells_by_type_script(
+                &self,
+                type_script: &PackedScript,
+                _: usize,
+            ) -> Result<Vec<LiveCell>, RpcError> {
+                if self.cell.type_script().as_ref().map(|t| t.as_slice())
+                    == Some(type_script.as_slice())
+                {
+                    Ok(vec![self.cell.clone()])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn dry_run_transaction(&self, _: &TransactionView) -> Result<(), RpcError> {
+                Ok(())
+            }
+            fn submit_transaction(&self, _: &TransactionView) -> Result<Byte32, RpcError> {
+                unreachable!()
+            }
+            fn get_transaction_status(&self, _: &Byte32) -> Result<TxStatus, RpcError> {
+                unreachable!()
+            }
+            fn tip_block_number(&self) -> Result<u64, RpcError> {
+                Ok(0)
+            }
+        }
+
+        impl crate::host_query::HostQueryRpc for OneProcess {
+            fn get_live_cell(&self, op: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
+                Ok((&self.cell.out_point == op).then(|| self.cell.clone()))
+            }
+
+            fn get_block_hash(&self, _: u64) -> Result<Option<[u8; 32]>, RpcError> {
+                unreachable!()
+            }
+            fn get_header_by_number(&self, _: u64) -> Result<Option<Vec<u8>>, RpcError> {
+                unreachable!()
+            }
+            fn get_header(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+                unreachable!()
+            }
+            fn get_cells_page(
+                &self,
+                _: &[u8],
+                _: u64,
+                _: u32,
+                _: &[u8],
+            ) -> Result<(Vec<crate::host_query::IndexedLiveCell>, Vec<u8>), RpcError> {
+                unreachable!()
+            }
+        }
+
+        let rpc = OneProcess { cell: state };
+        let entry = ProcessEntry {
+            identity_type_hash: type_hash,
+            identity: TypeIdIdentity::new(state_args),
+            code: TypeIdIdentity::new(code_args),
+            ssri_elf_path: None,
+        };
+        let mut resolver = ProcessResolver::for_entry(entry);
+        resolver.set_tick_process_code(Some(&code));
+        let resolved = resolver
+            .resolve(
+                &rpc,
+                &type_hash,
+                crate::fee::CidLockIdentity::new([0xC1; 32], ScriptHashType::Type),
+            )
+            .unwrap()
+            .expect("resolved");
+        assert_eq!(resolved.binary, bin, "SSRI binary must be code cell ELF");
+        let plan = EmbeddedSsri
+            .get_batch_plan(&resolved.binary)
+            .expect("Process.batch via ckb-vm");
+        assert_eq!(plan.max_intentions, 4);
+        assert_eq!(plan.handle_size, 4);
+    }
+
+    fn load_example_binary() -> Option<Vec<u8>> {
+        if let Ok(p) = std::env::var("CID_PROCESS_EXAMPLE_PATH") {
+            return std::fs::read(p).ok();
+        }
+        let here = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            here.join("../../tests/fixtures/cid_process_example"),
+            here.join("../tests/fixtures/cid_process_example"),
+        ];
+        for p in candidates {
+            if p.exists() {
+                return std::fs::read(p).ok();
+            }
+        }
+        None
+    }
 }
