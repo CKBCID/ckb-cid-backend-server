@@ -1,6 +1,6 @@
 //! End-to-end worker tick with the real example Process (EmbeddedSsri / ckb-vm):
-//! submitted tx bytes must equal `AssembledTx::as_molecule_bytes()` (backend fills
-//! nothing — one witness per input from the guest).
+//! submitted tx bytes equal guest `Process.assemble` output with host-merged
+//! execution `cell_deps` (backend does not rewrite witnesses).
 
 #[cfg(test)]
 mod tests {
@@ -128,10 +128,17 @@ mod tests {
             .ssri()
             .last_assembled()
             .expect("assemble must have recorded molecule bytes");
+        let guest = AssembledTx::from_bytes(&assembled).expect("guest assemble molecule");
+        let deps = loop_.state().tick_cell_deps;
+        let expected = guest.with_merged_cell_deps(&deps);
+        assert!(
+            !deps.is_empty(),
+            "tick must resolve execution cell_deps for submit"
+        );
         assert_eq!(
             submitted[0].data().as_slice(),
-            assembled.as_slice(),
-            "submitted tx must be byte-identical to Process.assemble output"
+            expected.as_molecule_bytes(),
+            "submitted tx must be guest assemble + host-merged cell_deps"
         );
         assert_eq!(
             submitted[0].witnesses().len(),
