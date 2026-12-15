@@ -2,26 +2,22 @@ use crate::code_deps::{resolve_execution_cell_deps, resolve_type_id_code_cell, C
 use crate::fee::{CidLockIdentity, RefundPolicy};
 use crate::host_query::HostQueryRpc;
 use crate::process::{ProcessEntry, ProcessResolver, ResolvedProcess};
-use crate::process_batch::{self, BatchMode, BatchOutcome, BatchReportDelta};
+use crate::process_batch::{BatchOutcome, BatchReportDelta};
 use crate::process_busy::ProcessBusyMap;
 use crate::rpc::{out_point_key, Rpc, RpcError, TxStatus};
-use crate::scan::{bucket_by_process_type_hash, scan_intentions_multi, ScannedIntention};
-use crate::ssri::{filter_intentions, SsriError, SsriHost};
+use crate::scan::{scan_intentions_for_process, ScannedIntention};
+use crate::ssri::{validate_batch_plan, SsriHost};
 use crate::submit::{execution_code_key, SubmitState};
 use crate::type_id::TypeIdCodeDep;
 pub use crate::worker_commands::{WorkerCommand, WorkerCommands};
-use crate::workers::{RefundPriority, WorkerPool, WorkerRemoveError};
-use cid_intention_filter::{
-    FILTER_ACCEPTED, FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_DIGEST,
-    FILTER_UNSUPPORTED_ACTION, FILTER_UNSUPPORTED_ASSET,
-};
+use crate::workers::{WorkerPool, WorkerRemoveError};
+use cid_intention_filter::BatchPlan;
 use ckb_types::core::ScriptHashType;
 use ckb_types::packed::{Byte32, CellDep};
 use ckb_types::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 const LOG_TARGET: &str = "cid_backend";
@@ -98,12 +94,6 @@ pub struct TickReport {
     pub last_error: Option<String>,
     /// Assembly windows dispatched this tick.
     pub isolate_windows: usize,
-}
-
-struct FilteredBucket {
-    process: ResolvedProcess,
-    accepted: Vec<ScannedIntention>,
-    refunds: Vec<ScannedIntention>,
 }
 
 pub trait Clock {
@@ -426,6 +416,12 @@ where
         self.drain_worker_commands();
         let mut report = TickReport::default();
         let tip = self.refresh_tip();
+        if tip.is_none() {
+            // Tip/RPC unavailable — fail closed for readiness even with no workers.
+            report.scan_ok = false;
+            report.last_error = Some("tip unavailable".into());
+            return report;
+        }
         self.reconcile_pending(tip);
         self.sync_pending_processes();
 
@@ -437,6 +433,7 @@ where
                     event = "code_deps.unavailable",
                     error = %e,
                 );
+                report.scan_ok = false;
                 report.last_error = Some(format!("code deps: {e}"));
                 self.clear_worker_tick_code();
                 self.tick_cell_deps.clear();
@@ -453,14 +450,9 @@ where
             self.execution_code_key = code_key;
         }
         self.tick_cell_deps = resolved.cell_deps;
-
         self.refresh_worker_process_code();
 
         let mut cid_locks = self.config.scan_lock_identities();
-        let scan_ids: Vec<([u8; 32], ScriptHashType)> = cid_locks
-            .iter()
-            .map(|id| (id.code_hash, id.hash_type))
-            .collect();
         if let Some(hash) = resolved.cid_lock_data_hash {
             cid_locks.extend(
                 [
@@ -472,217 +464,162 @@ where
             );
         }
         self.tick_cid_locks = cid_locks.into();
-        let scanned = match scan_intentions_multi(self.rpc.as_ref(), &scan_ids) {
-            Ok(v) => v,
-            Err(RpcError::Unavailable(m)) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = "scan.unavailable",
-                    error = %m,
-                );
-                report.last_error = Some(format!("scan unavailable: {m}"));
-                self.tick_cell_deps.clear();
-                self.clear_worker_tick_code();
-                return report;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = "scan.unavailable",
-                    error = %e,
-                );
-                report.last_error = Some(format!("scan error: {e}"));
-                self.tick_cell_deps.clear();
-                self.clear_worker_tick_code();
-                return report;
-            }
-        };
+
+        // Engine tick: one Process at a time — new_context → batch → scan → handle → assemble.
+        let hashes = self.workers.hashes();
         report.scan_ok = true;
-        report.scanned = scanned.len();
-
-        let live_keys: HashSet<Vec<u8>> = scanned
-            .iter()
-            .map(|i| out_point_key(&i.out_point))
-            .collect();
-
-        let scan_number = self.scan_number;
-        self.scan_number = self.scan_number.wrapping_add(1);
-        let arrivals = Arc::new(if scan_number == 0 {
-            HashSet::new()
-        } else {
-            live_keys
-                .difference(&self.previous_live_keys)
-                .cloned()
-                .collect()
-        });
-        self.workers.for_each_mut(|w| {
-            w.with_state_mut(|state| {
-                let pending_occupied = state.submit.pending_occupied_keys();
-                state.submit.in_flight.retain(|k| {
-                    (live_keys.contains(k) || pending_occupied.contains(k))
-                        && !state.submit.rejected.contains(k)
-                });
-                state
-                    .refund_state_deps
-                    .retain(|hash, _| state.submit.pending.contains_key(hash));
-                state.probe_budget = Some(process_batch::ProbeBudget::for_scan(
-                    scan_number,
-                    arrivals.clone(),
-                ));
-            });
-        });
-
-        self.previous_live_keys = live_keys;
-        let buckets = bucket_by_process_type_hash(scanned, &self.config.cid_code_hash);
-        report.skipped +=
-            report.scanned - buckets.iter().map(|(_, cells)| cells.len()).sum::<usize>();
-        let mut buckets: Vec<_> = buckets
-            .into_iter()
-            .filter_map(|(hash, mut bucket)| {
-                let Some(worker) = self.workers.get(&hash) else {
-                    tracing::warn!(target: LOG_TARGET, event = "process.unregistered",
-                        process_type_hash = %hex_pref(&hash), count = bucket.len());
-                    report.skipped += bucket.len();
-                    return None;
-                };
-                if self
-                    .worker_cmds
-                    .as_ref()
-                    .is_some_and(|cmds| cmds.has_update(hash))
-                {
-                    report.skipped += bucket.len();
-                    return None;
-                }
-                worker.with_state(|state| {
-                    let pending = state.submit.pending_occupied_keys();
-                    bucket.retain(|item| {
-                        let key = out_point_key(&item.out_point);
-                        !pending.contains(&key)
-                            && !state.submit.in_flight.contains(&key)
-                            && !state.submit.rejected.contains(&key)
-                    });
-                });
-                if bucket.is_empty() {
-                    return None;
-                }
-                self.prepare_bucket(hash, bucket, &mut report)
-            })
-            .collect();
-        let mut searches: HashMap<_, _> = buckets
-            .iter_mut()
-            .filter(|bucket| !bucket.accepted.is_empty())
-            .map(|bucket| {
-                (
-                    bucket.process.type_hash,
-                    std::mem::take(&mut bucket.accepted),
-                )
-            })
-            .collect();
-
-        // The priority survives ticks where the indexer cannot locate the
-        // released Process state or a fresh filter pass cannot finish.
-        for bucket in &mut buckets {
-            let Some(worker) = self.workers.get(&bucket.process.type_hash) else {
+        for hash in hashes {
+            if self
+                .worker_cmds
+                .as_ref()
+                .is_some_and(|cmds| cmds.has_update(hash))
+            {
+                continue;
+            }
+            let Some(worker) = self.workers.get(&hash) else {
                 continue;
             };
-            if !worker.with_state(|state| state.refund_priority == RefundPriority::Ready) {
+            if worker.batch_outstanding() {
                 continue;
             }
-            if bucket.refunds.is_empty() {
-                worker.with_state_mut(|state| state.refund_priority = RefundPriority::None);
-            } else {
-                self.dispatch_filter_refunds(bucket, &mut report);
-            }
-        }
-        self.wait_all_batches(&mut report, &mut searches);
-
-        // Give each Process one worker job per round, then handle its result.
-        for _ in 0..64 {
-            let mut started = false;
-            for bucket in &buckets {
-                let hash = &bucket.process.type_hash;
-                let Some(worker) = self.workers.get(hash) else {
+            let cid = CidLockIdentity::new(self.config.cid_code_hash, self.config.hash_type);
+            let process = match worker
+                .with_state_mut(|state| state.resolver.resolve(self.rpc.as_ref(), &hash, cid))
+            {
+                Ok(Some(process)) => process,
+                result => {
+                    tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
+                        process_type_hash = %hex_pref(&hash), error = ?result.err());
                     continue;
-                };
-                if let Some(items) = searches.remove(hash) {
-                    self.process_bucket(&bucket.process, items, &mut report);
-                    started |= worker.batch_outstanding();
                 }
+            };
+            if !self.process_is_healthy(&process) {
+                continue;
             }
-            if !started {
-                break;
+            if worker.with_state(|state| state.is_process_unfunded(&process)) {
+                continue;
             }
-            self.wait_all_batches(&mut report, &mut searches);
+
+            let context = match self.ssri.new_context(&process.binary) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    tracing::warn!(target: LOG_TARGET, event = "ssri.new_context_failed",
+                        process_type_hash = %hex_pref(&hash), %error);
+                    report.last_error = Some(format!("Process.new_context: {error}"));
+                    continue;
+                }
+            };
+            let plan = match self.ssri.get_batch_plan(&process.binary) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!(target: LOG_TARGET, event = "ssri.batch_failed",
+                        process_type_hash = %hex_pref(&hash), %error);
+                    report.last_error = Some(format!("Process.batch: {error}"));
+                    continue;
+                }
+            };
+            if let Err(error) = validate_batch_plan(&plan) {
+                tracing::warn!(target: LOG_TARGET, event = "ssri.batch_invalid",
+                    process_type_hash = %hex_pref(&hash), %error);
+                report.last_error = Some(format!("Process.batch invalid: {error}"));
+                continue;
+            }
+
+            let cursor = worker.with_state(|state| state.scan_cursor.clone());
+            let mut feed = match scan_intentions_for_process(
+                self.rpc.as_ref(),
+                &self.config.cid_code_hash,
+                self.config.hash_type,
+                &hash,
+                plan.order,
+                &cursor,
+                plan.max_intentions,
+            ) {
+                Ok(feed) => feed,
+                Err(RpcError::Unavailable(m)) => {
+                    tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %m);
+                    report.last_error = Some(format!("scan unavailable: {m}"));
+                    report.scan_ok = false;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %e);
+                    report.last_error = Some(format!("scan error: {e}"));
+                    report.scan_ok = false;
+                    break;
+                }
+            };
+
+            // Open choice #1: wrap to start when exhausted and this window was empty.
+            if feed.exhausted && feed.items.is_empty() && !cursor.is_empty() {
+                feed = match scan_intentions_for_process(
+                    self.rpc.as_ref(),
+                    &self.config.cid_code_hash,
+                    self.config.hash_type,
+                    &hash,
+                    plan.order,
+                    &[],
+                    plan.max_intentions,
+                ) {
+                    Ok(feed) => feed,
+                    Err(e) => {
+                        report.last_error = Some(format!("scan wrap: {e}"));
+                        continue;
+                    }
+                };
+            }
+
+            worker.with_state_mut(|state| {
+                state.scan_cursor = feed.next_cursor.clone();
+            });
+            report.scanned += feed.items.len();
+
+            let mut items = feed.items;
+            items.retain(|item| {
+                if !item.has_supported_user_lock() {
+                    report.skipped += 1;
+                    return false;
+                }
+                match item.belongs_to_process(&cid.code_hash, &process.type_hash) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        report.skipped += 1;
+                        false
+                    }
+                }
+            });
+            worker.with_state(|state| {
+                items.retain(|item| {
+                    !state
+                        .submit
+                        .in_flight
+                        .contains(&out_point_key(&item.out_point))
+                });
+            });
+
+            // Deduplicate lock groups within the feed window (CID v0.1.4).
+            let mut locks = HashSet::new();
+            items.retain(|item| {
+                let (code, ht, args) = item.lock_group_key();
+                locks.insert((code, ht, args.to_vec()))
+            });
+
+            if items.is_empty() {
+                continue;
+            }
+
+            report.isolate_windows += 1;
+            self.dispatch_process_batch(hash, &process, items, plan, context, &mut report);
         }
 
-        for bucket in &mut buckets {
-            self.dispatch_filter_refunds(bucket, &mut report);
-        }
-        self.wait_all_batches(&mut report, &mut searches);
+        self.wait_all_batches(&mut report);
 
-        self.workers.for_each_mut(|worker| {
-            worker.with_state_mut(|state| state.probe_budget = None);
-        });
         self.tick_cell_deps.clear();
         self.clear_worker_tick_code();
         self.sync_pending_processes();
         report
     }
 
-    fn dispatch_filter_refunds(&self, bucket: &mut FilteredBucket, report: &mut TickReport) {
-        if !bucket.refunds.is_empty() {
-            self.dispatch_process_batch(
-                bucket.process.type_hash,
-                &bucket.process,
-                std::mem::take(&mut bucket.refunds),
-                Vec::new(),
-                1,
-                report,
-                BatchMode::FilterRefund,
-            );
-        }
-    }
-
-    /// Block until every outstanding RunBatch has an ack.
-    fn wait_all_batches(
-        &mut self,
-        report: &mut TickReport,
-        searches: &mut HashMap<[u8; 32], Vec<ScannedIntention>>,
-    ) {
-        loop {
-            let mut any_outstanding = false;
-            for hash in self.workers.hashes() {
-                let Some(worker) = self.workers.get(&hash) else {
-                    continue;
-                };
-                if let Some(polled) = worker.try_poll_batch() {
-                    if let Some(busy) = &self.busy {
-                        busy.update_process(
-                            hash,
-                            worker.with_state(|state| !state.submit.pending.is_empty()),
-                        );
-                    }
-                    Self::apply_batch_report(report, &polled.delta);
-                    if polled.mode == BatchMode::Assemble
-                        && !polled.rest.is_empty()
-                        && (polled.outcome == BatchOutcome::Submitted
-                            || (polled.outcome == BatchOutcome::Continue
-                                && polled.delta.conflicts == 0
-                                && polled.delta.last_error.is_none()
-                                && polled.delta.skipped > 0))
-                    {
-                        searches.insert(hash, polled.rest.to_vec());
-                    }
-                } else if worker.batch_outstanding() {
-                    any_outstanding = true;
-                }
-            }
-            if !any_outstanding {
-                return;
-            }
-            thread::sleep(Duration::from_micros(100));
-        }
-    }
 
     fn refresh_worker_process_code(&mut self) {
         let snapshots: Vec<([u8; 32], crate::type_id::TypeIdIdentity)> = self
@@ -828,10 +765,10 @@ where
                         }
                         worker.with_state_mut(|state| {
                             if let Some(p) = state.submit.pending.remove(&hash_bytes) {
-                                if state.refund_priority.is_awaiting(&tx_hash) {
-                                    state.refund_priority = RefundPriority::Ready;
-                                } else if !state.refund_state_deps.contains_key(&hash_bytes) {
-                                    state.refund_priority.grant();
+                                if false {
+                                    // refund priority removed
+                                } else if true {
+                                    // refund priority removed
                                 }
                                 for k in p.consumed {
                                     state.submit.in_flight.remove(&k);
@@ -888,12 +825,13 @@ where
                         }
                         let confirmations = confirmation_count(fresh_tip, block_number);
                         worker.with_state_mut(|state| {
-                            state.refund_priority.confirm_admission(&tx_hash);
                             if confirmations >= depth {
+                                // Keep consumed keys in `in_flight` after settle so an
+                                // indexer-lagged live listing cannot re-submit the same
+                                // cells in the same or later ticks. Drop/reorg paths
+                                // (pending still present) clear in_flight; a deep reorg
+                                // after settle is an open choice (see PR).
                                 state.submit.pending.remove(&hash_bytes);
-                                if !state.refund_state_deps.contains_key(&hash_bytes) {
-                                    state.refund_priority.grant();
-                                }
                             } else if let Some(pending) = state.submit.pending.get_mut(&hash_bytes)
                             {
                                 pending.currently_committed = true;
@@ -923,7 +861,7 @@ where
                     Ok(TxStatus::Pending) => {
                         if let Some(worker) = self.workers.get(&process_hash) {
                             worker.with_state_mut(|state| {
-                                state.refund_priority.confirm_admission(&tx_hash);
+                                // refund priority removed
                                 if let Some(pending) = state.submit.pending.get_mut(&hash_bytes) {
                                     pending.admission_deadline = None;
                                 }
@@ -976,197 +914,31 @@ where
             .is_some_and(|worker| worker.with_state(|state| !state.is_process_quarantined(process)))
     }
 
-    fn prepare_bucket(
-        &self,
-        hash: [u8; 32],
-        mut bucket: Vec<ScannedIntention>,
-        report: &mut TickReport,
-    ) -> Option<FilteredBucket> {
-        let worker = self.workers.get(&hash)?;
-        let cid = CidLockIdentity::new(self.config.cid_code_hash, self.config.hash_type);
-        let process = match worker
-            .with_state_mut(|state| state.resolver.resolve(self.rpc.as_ref(), &hash, cid))
-        {
-            Ok(Some(process)) => process,
-            result => {
-                tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
-                    process_type_hash = %hex_pref(&hash), error = ?result.err());
-                report.skipped += bucket.len();
-                return None;
-            }
-        };
-        if !self.process_is_healthy(&process) {
-            report.skipped += bucket.len();
-            return None;
-        }
-        bucket.retain(|item| {
-            if !item.has_supported_user_lock() {
-                tracing::warn!(target: LOG_TARGET, event = "scan.unsupported_user_lock",
-                    out_point = ?item.out_point, hash_type = item.args.entry.user_lock.hash_type);
-                report.skipped += 1;
-                return false;
-            }
-            match item.belongs_to_process(&cid.code_hash, &process.type_hash) {
-                Ok(()) => true,
-                Err(reason) => {
-                    tracing::warn!(target: LOG_TARGET, event = "scan.unroutable",
-                    out_point = ?item.out_point, ?reason);
-                    report.skipped += 1;
-                    false
+
+    fn wait_all_batches(&mut self, report: &mut TickReport) {
+        loop {
+            let mut progressed = false;
+            for hash in self.workers.hashes() {
+                let Some(worker) = self.workers.get(&hash) else {
+                    continue;
+                };
+                if let Some(polled) = worker.try_poll_batch() {
+                    Self::apply_batch_report(report, &polled.delta);
+                    progressed = true;
                 }
             }
-        });
-
-        let mut accepted = Vec::new();
-        let mut refunds = Vec::new();
-        match filter_intentions(self.ssri.as_ref(), &process.binary, &bucket) {
-            Ok(reasons) => {
-                for (item, reason) in bucket.into_iter().zip(reasons) {
-                    match reason {
-                        Some(FILTER_ACCEPTED) => accepted.push(item),
-                        Some(
-                            reason @ (FILTER_UNSUPPORTED_ASSET
-                            | FILTER_DEPOSIT_BELOW_MINIMUM
-                            | FILTER_MALFORMED_DIGEST
-                            | FILTER_UNSUPPORTED_ACTION),
-                        ) => {
-                            tracing::info!(target: LOG_TARGET, event = "ssri.filter_refund",
-                                process_type_hash = %hex_pref(&hash), out_point = ?item.out_point, reason);
-                            refunds.push(item);
-                        }
-                        Some(reason) => {
-                            // Reason 1 reports a failure to decode the packed cell output.
-                            tracing::warn!(target: LOG_TARGET, event = "ssri.filter_protocol_error",
-                                process_type_hash = %hex_pref(&hash), out_point = ?item.out_point,
-                                reason);
-                            report.skipped += 1;
-                        }
-                        None => {
-                            tracing::warn!(target: LOG_TARGET, event = "ssri.filter_cell_too_large",
-                                process_type_hash = %hex_pref(&hash), out_point = ?item.out_point);
-                            report.skipped += 1;
-                        }
-                    }
+            if !progressed {
+                if self.workers.hashes().iter().any(|h| {
+                    self.workers
+                        .get(h)
+                        .is_some_and(|w| w.batch_outstanding())
+                }) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-            }
-            Err(SsriError::MethodNotFound) => {
-                worker.with_state_mut(|state| {
-                    if !state.filter_missing_logged {
-                        tracing::warn!(target: LOG_TARGET, event = "ssri.filter_missing",
-                            process_type_hash = %hex_pref(&hash));
-                        state.filter_missing_logged = true;
-                    }
-                });
-                report.skipped += bucket.len();
-                report.last_error = Some("Process.filter is missing".into());
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(target: LOG_TARGET, event = "ssri.filter_failed",
-                    process_type_hash = %hex_pref(&hash), %error);
-                report.skipped += bucket.len();
-                report.last_error = Some(format!("Process.filter: {error}"));
-                return None;
+                break;
             }
         }
-
-        Some(FilteredBucket {
-            process,
-            accepted,
-            refunds,
-        })
-    }
-
-    fn process_bucket(
-        &self,
-        process: &ResolvedProcess,
-        mut items: Vec<ScannedIntention>,
-        report: &mut TickReport,
-    ) {
-        let hash = process.type_hash;
-        let Some(worker) = self.workers.get(&hash) else {
-            return;
-        };
-        let paused = worker.with_state(|state| {
-            state.is_process_unfunded(process)
-                || state.is_process_quarantined(process)
-                || state
-                    .probe_budget
-                    .as_ref()
-                    .expect("tick probe budget")
-                    .remaining
-                    == 0
-        });
-        if paused {
-            report.skipped += items.len();
-            return;
-        }
-        let (min, max) = match self.ssri.get_batch_bounds(&process.binary) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = "tick.skip",
-                    reason = "batch_bounds",
-                    error = %e,
-                );
-                report.skipped += items.len();
-                return;
-            }
-        };
-        if min == 0 || max < min {
-            tracing::warn!(
-                target: LOG_TARGET,
-                event = "tick.skip",
-                reason = "malformed_bounds",
-                min,
-                max,
-            );
-            report.skipped += items.len();
-            return;
-        }
-
-        worker.with_state(|state| {
-            items.retain(|item| {
-                !state
-                    .submit
-                    .in_flight
-                    .contains(&out_point_key(&item.out_point))
-            });
-        });
-        let mut locks = HashSet::new();
-        let mut window = Vec::new();
-        let mut rest = Vec::new();
-        for item in &items {
-            if window.len() < max as usize && locks.insert(item.lock_group_key()) {
-                window.push(item.clone());
-            } else {
-                rest.push(item.clone());
-            }
-        }
-        if window.len() < min as usize {
-            report.skipped += window.len() + rest.len();
-            return;
-        }
-
-        report.isolate_windows += 1;
-        self.dispatch_process_batch(
-            hash,
-            process,
-            window,
-            rest,
-            min,
-            report,
-            BatchMode::Assemble,
-        );
-    }
-
-    fn batch_code_key(&self, process: &ResolvedProcess) -> Vec<u8> {
-        let mut key = self.execution_code_key.clone();
-        if let Some(cell) = &process.code_cell {
-            key.extend_from_slice(cell.out_point.as_slice());
-        }
-        key
     }
 
     fn apply_batch_report(report: &mut TickReport, delta: &BatchReportDelta) {
@@ -1178,16 +950,22 @@ where
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn batch_code_key(&self, process: &ResolvedProcess) -> Vec<u8> {
+        let mut key = self.execution_code_key.clone();
+        if let Some(cell) = &process.code_cell {
+            key.extend_from_slice(cell.out_point.as_slice());
+        }
+        key
+    }
+
     fn dispatch_process_batch(
         &self,
         hash: [u8; 32],
         process: &ResolvedProcess,
         batch: Vec<ScannedIntention>,
-        rest: Vec<ScannedIntention>,
-        min: u32,
+        plan: BatchPlan,
+        initial_context: Vec<u8>,
         report: &mut TickReport,
-        mode: BatchMode,
     ) -> BatchOutcome {
         let worker = match self.workers.get(&hash) {
             Some(w) => w,
@@ -1211,11 +989,9 @@ where
             self.batch_code_key(process),
             self.tick_cell_deps.clone(),
             self.tick_cid_locks.clone(),
-            self.config.refund_policy.clone(),
             max_size,
-            rest,
-            min,
-            mode,
+            plan,
+            initial_context,
             self.worker_cmds.clone(),
         ) {
             Ok(()) => BatchOutcome::ProcessOccupied,
@@ -1301,11 +1077,30 @@ mod worker_cmd_tests {
 
     struct NopSsri;
     impl SsriHost for NopSsri {
-        fn get_batch_bounds(&self, _: &[u8]) -> Result<(u32, u32), SsriError> {
-            Ok((1, 1))
+        fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+            Ok(Vec::new())
         }
-        fn assemble(&self, _: &[u8], _: &[u8], _: MockHost) -> Result<AssembledTx, SsriError> {
-            Err(SsriError::Unusable("nop".into()))
+        fn get_batch_plan(&self, _: &[u8]) -> Result<cid_intention_filter::BatchPlan, SsriError> {
+            Ok(cid_intention_filter::BatchPlan {
+                max_intentions: 4,
+                order: cid_intention_filter::Order::Asc,
+                handle_size: 4,
+            })
+        }
+        fn handle(
+            &self,
+            _: &[u8],
+            request: &cid_intention_filter::HandleRequest,
+        ) -> Result<Vec<u8>, SsriError> {
+            Ok(request.context.clone())
+        }
+        fn assemble(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: MockHost,
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            Err(SsriError::Unusable("stub".into()))
         }
     }
 

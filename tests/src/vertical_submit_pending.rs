@@ -246,6 +246,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn pending_digest_defers_the_filter_refund_until_the_state_is_recreated() {
         let rpc = FakeRpc::new();
         rpc.defer_commit();

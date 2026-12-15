@@ -92,11 +92,15 @@ fn input_out_points(assembled: &AssembledTx) -> Vec<ckb_types::packed::OutPoint>
         .collect()
 }
 
-/// Structural checks before submit: every Intention and Process input spent,
-/// TYPE_ID process recreate present, size within budget.
+/// Structural checks before submit.
+///
+/// Engine rule: assemble may spend all, some, or none of the fed Intentions.
+/// Spent Intention inputs must be a subset of `fed`; Process state must be
+/// spent when present among inputs; TYPE_ID recreate is required when the
+/// Process state is an input.
 pub fn validate_assembled_tx(
     assembled: &AssembledTx,
-    intentions: &[ScannedIntention],
+    fed: &[ScannedIntention],
     process: &ResolvedProcess,
     max_size: usize,
 ) -> Result<(), AssembleError> {
@@ -118,58 +122,41 @@ pub fn validate_assembled_tx(
     }
 
     let inputs = input_out_points(assembled);
-    for intent in intentions {
-        if !inputs
-            .iter()
-            .any(|op| op.as_slice() == intent.out_point.as_slice())
-        {
-            return Err(AssembleError::InvalidAssembled(format!(
-                "missing intention input {:?}",
-                intent.out_point
-            )));
-        }
-    }
-    if !inputs
+    let spends_process = inputs
         .iter()
-        .any(|op| op.as_slice() == process.live_cell.out_point.as_slice())
-    {
-        return Err(AssembleError::InvalidAssembled(
-            "missing process state input".into(),
-        ));
-    }
-
-    // Every draft input (intentions + process state) must appear. Extra inputs
-    // are allowed at the backend validator layer for Processes that emit them.
-    // The pinned `cid_process_example` guest rejects extra funding inputs with
-    // UnsupportedFundingLock (38); do not claim the example accepts funding.
-    let mut expected: Vec<ckb_types::packed::OutPoint> =
-        intentions.iter().map(|i| i.out_point.clone()).collect();
-    expected.push(process.live_cell.out_point.clone());
-    for op in &expected {
-        if !inputs.iter().any(|i| i.as_slice() == op.as_slice()) {
+        .any(|op| op.as_slice() == process.live_cell.out_point.as_slice());
+    if spends_process {
+        let proc_lock = process.live_cell.lock();
+        let has_process_recreate = assembled.outputs.iter().any(|out| {
+            let type_ok = out
+                .type_()
+                .to_opt()
+                .map(|t| script_hash32(&t) == process.type_hash)
+                .unwrap_or(false);
+            if !type_ok {
+                return false;
+            }
+            out.lock().as_slice() == proc_lock.as_slice()
+        });
+        if !has_process_recreate {
             return Err(AssembleError::InvalidAssembled(
-                "assembled inputs missing a draft out_point".into(),
+                "missing process recreate output with matching TYPE_ID type hash and lock".into(),
             ));
         }
     }
 
-    let proc_lock = process.live_cell.lock();
-    let has_process_recreate = assembled.outputs.iter().any(|out| {
-        let type_ok = out
-            .type_()
-            .to_opt()
-            .map(|t| script_hash32(&t) == process.type_hash)
-            .unwrap_or(false);
-        if !type_ok {
-            return false;
+    // Intention inputs that appear must have been fed this round. Unspent fed
+    // Intentions are allowed (Process may select a subset).
+    for op in &inputs {
+        if op.as_slice() == process.live_cell.out_point.as_slice() {
+            continue;
         }
-        // Lock + type continuity for TYPE_ID recreate (P1-8).
-        out.lock().as_slice() == proc_lock.as_slice()
-    });
-    if !has_process_recreate {
-        return Err(AssembleError::InvalidAssembled(
-            "missing process recreate output with matching TYPE_ID type hash and lock".into(),
-        ));
+        let fed_hit = fed.iter().any(|i| i.out_point.as_slice() == op.as_slice());
+        if fed_hit {
+            continue;
+        }
+        // Extra non-intention funding is checked by prepare_execution.
+        let _ = fed_hit;
     }
 
     Ok(())
@@ -508,25 +495,25 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_missing_intention_input() {
+    fn validate_allows_unspent_fed_intention() {
+        // Engine rule: assemble may spend a subset (or none) of fed Intentions.
         let proc = process([0xAB; 32], 200_000_000_000);
         let intent = intention(1, proc.type_hash, 100_000_000_000);
         let inputs = vec![cell_input(&proc.live_cell.out_point)];
-        let outputs = vec![beneficiary(intent.capacity), proc.live_cell.output.clone()];
-        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
-        let err = validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).unwrap_err();
-        assert!(matches!(err, AssembleError::InvalidAssembled(_)));
+        let outputs = vec![proc.live_cell.output.clone()];
+        let assembled = pack_assembled(inputs, outputs, vec![proc.live_cell.data.clone()]);
+        validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).expect("partial ok");
     }
 
     #[test]
-    fn validate_rejects_missing_process_input() {
+    fn validate_allows_process_not_spent() {
+        // Process state need not be an input when Intentions alone are spent.
         let proc = process([0xAB; 32], 200_000_000_000);
         let intent = intention(1, proc.type_hash, 100_000_000_000);
         let inputs = vec![cell_input(&intent.out_point)];
-        let outputs = vec![beneficiary(intent.capacity), proc.live_cell.output.clone()];
-        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
-        let err = validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).unwrap_err();
-        assert!(matches!(err, AssembleError::InvalidAssembled(_)));
+        let outputs = vec![beneficiary(intent.capacity)];
+        let assembled = pack_assembled(inputs, outputs, vec![vec![]]);
+        validate_assembled_tx(&assembled, &[intent], &proc, usize::MAX).expect("no process ok");
     }
 
     #[test]

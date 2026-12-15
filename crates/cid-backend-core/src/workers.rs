@@ -1,18 +1,16 @@
 //! One OS thread per configured Process. Batch submit work runs on that thread.
 
-use crate::fee::{CidLockIdentity, RefundPolicy};
+use crate::fee::CidLockIdentity;
 use crate::host_query::HostQueryRpc;
 use crate::process::ResolvedProcess;
 use crate::process::{ProcessEntry, ProcessResolver};
-use crate::process_batch::{
-    run_process_batch, BatchMode, BatchOutcome, BatchReportDelta, ProbeBudget, ProcessBatchParams,
-    RefundWarnings,
-};
+use crate::process_batch::{run_process_batch, BatchOutcome, BatchReportDelta, ProcessBatchParams};
 use crate::rpc::{LiveCell, Rpc};
 use crate::scan::ScannedIntention;
 use crate::ssri::SsriHost;
 use crate::submit::SubmitState;
 use crate::worker_commands::WorkerCommands;
+use cid_intention_filter::BatchPlan;
 use ckb_types::packed::{Byte32, CellDep, OutPoint};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,50 +36,18 @@ fn process_snapshot(process: &ResolvedProcess) -> (OutPoint, Option<OutPoint>) {
     )
 }
 
-#[derive(Default, PartialEq, Eq)]
-pub(crate) enum RefundPriority {
-    #[default]
-    None,
-    Ready,
-    AwaitingStatus(Byte32),
-}
-
-impl RefundPriority {
-    pub(crate) fn grant(&mut self) {
-        if !matches!(self, Self::AwaitingStatus(_)) {
-            *self = Self::Ready;
-        }
-    }
-
-    pub(crate) fn is_awaiting(&self, tx_hash: &Byte32) -> bool {
-        matches!(self, Self::AwaitingStatus(pending) if pending == tx_hash)
-    }
-
-    pub(crate) fn confirm_admission(&mut self, tx_hash: &Byte32) {
-        if self.is_awaiting(tx_hash) {
-            *self = Self::None;
-        }
-    }
-}
-
 /// Per-Process mutable state (digest thread and worker thread via lock).
 pub struct ProcessWorkerState {
     pub entry: ProcessEntry,
     pub resolver: ProcessResolver,
     pub submit: SubmitState,
-    /// State dependencies of submitted filter refunds, keyed by transaction.
-    pub(crate) refund_state_deps: HashMap<Vec<u8>, OutPoint>,
-    /// Give refunds the first opportunity after a digest releases Process state.
-    pub(crate) refund_priority: RefundPriority,
-    pub(crate) refund_warnings: RefundWarnings,
     unfunded_process: Option<(OutPoint, Option<OutPoint>)>,
-    /// Shared across assembly jobs within a tick, cleared after all jobs finish.
-    pub(crate) probe_budget: Option<ProbeBudget>,
     pub generation: u64,
     /// Exit 41 quarantines a state/code pair for the lifetime of the worker.
     quarantines: HashSet<(OutPoint, Option<OutPoint>)>,
-    pub(crate) filter_missing_logged: bool,
     last_process_code: Option<OutPoint>,
+    /// Indexer scan cursor for the engine tick (opaque bytes). Memory-only.
+    pub(crate) scan_cursor: Vec<u8>,
 }
 
 impl ProcessWorkerState {
@@ -95,15 +61,11 @@ impl ProcessWorkerState {
             entry,
             resolver,
             submit: SubmitState::default(),
-            refund_state_deps: HashMap::new(),
-            refund_priority: RefundPriority::None,
-            refund_warnings: RefundWarnings::default(),
             unfunded_process: None,
-            probe_budget: None,
             generation,
             quarantines: HashSet::new(),
-            filter_missing_logged: false,
             last_process_code: None,
+            scan_cursor: Vec::new(),
         }
     }
 
@@ -111,7 +73,6 @@ impl ProcessWorkerState {
         if let Some(cell) = cell {
             if self.last_process_code.as_ref() != Some(&cell.out_point) {
                 self.last_process_code = Some(cell.out_point.clone());
-                self.filter_missing_logged = false;
                 self.unfunded_process = None;
                 self.clear_execution_rejections();
             }
@@ -139,12 +100,6 @@ impl ProcessWorkerState {
         self.submit.rejected_combos.clear();
     }
 
-    pub(crate) fn has_pending_filter_refund(&self, state: &OutPoint) -> bool {
-        self.submit.pending.iter().any(|(hash, tx)| {
-            !tx.currently_committed && self.refund_state_deps.get(hash) == Some(state)
-        })
-    }
-
     pub fn process_type_hash(&self) -> [u8; 32] {
         self.entry.identity_type_hash
     }
@@ -159,14 +114,12 @@ enum ProcessWorkerJob {
         job_epoch: u64,
         process: ResolvedProcess,
         batch: Vec<ScannedIntention>,
-        rest: Arc<[ScannedIntention]>,
         execution_code_key: Vec<u8>,
         tick_cell_deps: Vec<CellDep>,
         cid_locks: Arc<[CidLockIdentity]>,
-        refund_policy: RefundPolicy,
         max_assembled_tx_bytes: usize,
-        min: u32,
-        mode: BatchMode,
+        plan: BatchPlan,
+        initial_context: Vec<u8>,
         commands: Option<Arc<WorkerCommands>>,
         reply: SyncSender<(BatchOutcome, BatchReportDelta)>,
     },
@@ -174,16 +127,12 @@ enum ProcessWorkerJob {
 
 struct PendingBatch {
     reply: Receiver<(BatchOutcome, BatchReportDelta)>,
-    rest: Arc<[ScannedIntention]>,
-    mode: BatchMode,
 }
 
 /// Completed RunBatch poll result for the digest loop.
 pub struct PolledBatch {
     pub outcome: BatchOutcome,
     pub delta: BatchReportDelta,
-    pub rest: Arc<[ScannedIntention]>,
-    pub(crate) mode: BatchMode,
 }
 
 /// Handle to a Process worker thread.
@@ -239,18 +188,16 @@ impl ProcessWorker {
         let pending = slot.as_ref()?;
         match pending.reply.try_recv() {
             Ok(result) => {
-                let pending = slot.take().expect("pending");
+                let _pending = slot.take().expect("pending");
                 self.batch_outstanding.store(false, Ordering::SeqCst);
                 Some(PolledBatch {
                     outcome: result.0,
                     delta: result.1,
-                    rest: pending.rest,
-                    mode: pending.mode,
                 })
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
-                let pending = slot.take().expect("pending");
+                let _pending = slot.take().expect("pending");
                 self.batch_outstanding.store(false, Ordering::SeqCst);
                 Some(PolledBatch {
                     outcome: BatchOutcome::Continue,
@@ -258,8 +205,6 @@ impl ProcessWorker {
                         last_error: Some("worker dead: RunBatch reply channel closed".into()),
                         ..BatchReportDelta::default()
                     },
-                    rest: pending.rest,
-                    mode: pending.mode,
                 })
             }
         }
@@ -277,11 +222,9 @@ impl ProcessWorker {
         execution_code_key: Vec<u8>,
         tick_cell_deps: Vec<CellDep>,
         cid_locks: Arc<[CidLockIdentity]>,
-        refund_policy: RefundPolicy,
         max_assembled_tx_bytes: usize,
-        rest: Vec<ScannedIntention>,
-        min: u32,
-        mode: BatchMode,
+        plan: BatchPlan,
+        initial_context: Vec<u8>,
         commands: Option<Arc<WorkerCommands>>,
     ) -> Result<(), StartBatchError> {
         if self
@@ -292,7 +235,6 @@ impl ProcessWorker {
             return Err(StartBatchError::AlreadyOutstanding);
         }
         let job_epoch = self.epoch.load(Ordering::SeqCst);
-        let rest: Arc<[_]> = rest.into();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .job_tx
@@ -300,14 +242,12 @@ impl ProcessWorker {
                 job_epoch,
                 process,
                 batch,
-                rest: rest.clone(),
                 execution_code_key,
                 tick_cell_deps,
                 cid_locks,
-                refund_policy,
                 max_assembled_tx_bytes,
-                min,
-                mode,
+                plan,
+                initial_context,
                 commands,
                 reply: reply_tx,
             })
@@ -319,8 +259,6 @@ impl ProcessWorker {
         let mut slot = self.pending.lock().expect("pending batch");
         *slot = Some(PendingBatch {
             reply: reply_rx,
-            rest,
-            mode,
         });
         Ok(())
     }
@@ -373,14 +311,12 @@ fn worker_thread_main<R, S>(
                 job_epoch,
                 process,
                 batch,
-                rest,
                 execution_code_key,
                 tick_cell_deps,
                 cid_locks,
-                refund_policy,
                 max_assembled_tx_bytes,
-                min,
-                mode,
+                plan,
+                initial_context,
                 commands,
                 reply,
             } => {
@@ -409,16 +345,14 @@ fn worker_thread_main<R, S>(
                         state: state.clone(),
                         process: &process,
                         batch,
-                        rest: &rest,
                         execution_code_key: &execution_code_key,
                         tick_cell_deps: &tick_cell_deps,
                         cid_locks: &cid_locks,
-                        refund_policy: &refund_policy,
                         max_assembled_tx_bytes,
                         job_epoch,
                         epoch: epoch.clone(),
-                        min,
-                        mode,
+                        plan,
+                        initial_context,
                         commands,
                     },
                 );
@@ -566,7 +500,6 @@ where
                     state.resolver = ProcessResolver::for_entry(entry);
                     if code_changed {
                         state.last_process_code = None;
-                        state.filter_missing_logged = false;
                         state.unfunded_process = None;
                         state.clear_execution_rejections();
                     }
@@ -680,10 +613,29 @@ mod tests {
 
     struct NopSsri;
     impl SsriHost for NopSsri {
-        fn get_batch_bounds(&self, _: &[u8]) -> Result<(u32, u32), SsriError> {
-            Ok((1, 1))
+        fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+            Ok(vec![])
         }
-        fn assemble(&self, _: &[u8], _: &[u8], _: MockHost) -> Result<AssembledTx, SsriError> {
+        fn get_batch_plan(&self, _: &[u8]) -> Result<cid_intention_filter::BatchPlan, SsriError> {
+            Ok(cid_intention_filter::BatchPlan {
+                max_intentions: 1,
+                order: cid_intention_filter::Order::Asc,
+                handle_size: 1,
+            })
+        }
+        fn handle(
+            &self,
+            _: &[u8],
+            _: &cid_intention_filter::HandleRequest,
+        ) -> Result<Vec<u8>, SsriError> {
+            Ok(vec![])
+        }
+        fn assemble(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: MockHost,
+        ) -> Result<Option<AssembledTx>, SsriError> {
             Err(SsriError::Unusable("nop".into()))
         }
     }

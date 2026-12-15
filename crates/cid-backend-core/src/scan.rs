@@ -1,7 +1,10 @@
+use crate::host_query::{HostQueryRpc, IndexedLiveCell};
 use crate::rpc::{LiveCell, Rpc, RpcError};
 use cid_intention_filter::{
-    intention_belongs_to_process, intention_process_type_id, IntentionRouteError,
+    intention_belongs_to_process, intention_process_type_id, IntentionRouteError, Order,
 };
+use cid_process_executor::host_query::{Script as HqScript, ScriptType};
+use cid_process_executor::SearchKey;
 use cid_protocol::{CidArgs, Script as CidScript};
 use ckb_types::core::ScriptHashType;
 use ckb_types::packed::{OutPoint, Script};
@@ -115,6 +118,92 @@ pub fn scan_intentions_multi<R: Rpc>(
         }
     }
     Ok(out)
+}
+
+/// Result of a cursor-based Intention feed for one Process.
+#[derive(Clone, Debug, Default)]
+pub struct IntentionFeed {
+    pub items: Vec<ScannedIntention>,
+    /// Next indexer cursor. Empty means exhausted; callers may wrap to `[]`.
+    pub next_cursor: Vec<u8>,
+    /// True when the indexer reported no further pages (before wrap).
+    pub exhausted: bool,
+}
+
+/// Scan up to `max` Intentions for `process_type_hash` via indexer pages.
+///
+/// Choice (open): when the cursor is exhausted, return `exhausted=true` and an
+/// empty `next_cursor`. The sequencer wraps to the start on the next tick.
+pub fn scan_intentions_for_process<R: HostQueryRpc>(
+    rpc: &R,
+    cid_code_hash: &[u8; 32],
+    hash_type: ScriptHashType,
+    process_type_hash: &[u8; 32],
+    order: Order,
+    after: &[u8],
+    max: u32,
+) -> Result<IntentionFeed, RpcError> {
+    if max == 0 {
+        return Ok(IntentionFeed {
+            next_cursor: after.to_vec(),
+            ..IntentionFeed::default()
+        });
+    }
+    let key = SearchKey {
+        script: HqScript {
+            code_hash: *cid_code_hash,
+            hash_type: hash_type as u8,
+            args: vec![],
+        },
+        script_type: ScriptType::Lock,
+        script_search_mode: None,
+        filter: None,
+        with_data: Some(true),
+        group_by_transaction: None,
+    };
+    let key_bytes = serde_molecule::to_vec(&key, false)
+        .map_err(|e| RpcError::Unavailable(format!("search key encode: {e}")))?;
+    let order_u64 = order.as_u64();
+    let mut cursor = after.to_vec();
+    let mut items = Vec::new();
+    let mut exhausted = false;
+    const PAGE: u32 = 50;
+    loop {
+        if items.len() >= max as usize {
+            break;
+        }
+        let (page, next): (Vec<IndexedLiveCell>, Vec<u8>) =
+            rpc.get_cells_page(&key_bytes, order_u64, PAGE, &cursor)?;
+        if page.is_empty() {
+            exhausted = true;
+            cursor.clear();
+            break;
+        }
+        for indexed in page {
+            if let Some(item) = decode_one(&indexed.cell) {
+                if intention_process_type_id(&item.protocol_lock(), cid_code_hash)
+                    .ok()
+                    .as_ref()
+                    == Some(process_type_hash)
+                {
+                    items.push(item);
+                    if items.len() >= max as usize {
+                        break;
+                    }
+                }
+            }
+        }
+        cursor = next;
+        if cursor.is_empty() {
+            exhausted = true;
+            break;
+        }
+    }
+    Ok(IntentionFeed {
+        items,
+        next_cursor: cursor,
+        exhausted,
+    })
 }
 
 pub fn bucket_by_process_type_hash(

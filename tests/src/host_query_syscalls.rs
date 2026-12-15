@@ -407,12 +407,30 @@ mod tests {
         assert!(HostQuery::find_cell_data_by_out_point(&host, intent_op.as_slice()).is_some());
         assert_eq!(HostQuery::get_block_hash(&host, 0), Some([0xAB; 32]));
 
-        let draft = build_draft_tx(&cells);
-        let assembled = ProcessExecutor::new(bin)
-            .assemble(&draft, host)
-            .expect("Process.assemble via real executor + FakeRpc-seeded MockHost");
+        use cid_intention_filter::{HandleRequest, IntentionCell};
+
+        let executor = ProcessExecutor::new(bin);
+        let context = executor
+            .new_context()
+            .expect("Process.new_context");
+        let request = HandleRequest {
+            context,
+            intentions: vec![IntentionCell {
+                out_point: intent.out_point.as_slice().to_vec(),
+                output: intent.output.as_slice().to_vec(),
+                data: intent.data.clone(),
+            }],
+        };
+        let context = executor
+            .handle(&request)
+            .expect("Process.handle");
+        let assembled = executor
+            .assemble(&context, host)
+            .expect("Process.assemble via real executor + FakeRpc-seeded MockHost")
+            .expect("assemble returned a transaction");
         assert_eq!(assembled.inputs.len(), assembled.witnesses.len());
         assert_eq!(assembled.outputs.len(), 2);
         let _ = AssembledTx::from_bytes(assembled.as_molecule_bytes()).unwrap();
+        let _ = build_draft_tx(&cells);
     }
 }

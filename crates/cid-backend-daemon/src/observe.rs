@@ -754,11 +754,30 @@ mod tests {
 
     struct NoopSsri;
     impl SsriHost for NoopSsri {
-        fn get_batch_bounds(&self, _: &[u8]) -> Result<(u32, u32), SsriError> {
-            Ok((1, 1))
+        fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+            Ok(Vec::new())
         }
-        fn assemble(&self, _: &[u8], _: &[u8], _: MockHost) -> Result<AssembledTx, SsriError> {
-            Err(SsriError::Unusable("noop".into()))
+        fn get_batch_plan(&self, _: &[u8]) -> Result<cid_intention_filter::BatchPlan, SsriError> {
+            Ok(cid_intention_filter::BatchPlan {
+                max_intentions: 4,
+                order: cid_intention_filter::Order::Asc,
+                handle_size: 4,
+            })
+        }
+        fn handle(
+            &self,
+            _: &[u8],
+            request: &cid_intention_filter::HandleRequest,
+        ) -> Result<Vec<u8>, SsriError> {
+            Ok(request.context.clone())
+        }
+        fn assemble(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: MockHost,
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            Err(SsriError::Unusable("stub".into()))
         }
     }
 
@@ -822,6 +841,6 @@ mod tests {
             .last_error
             .as_deref()
             .unwrap()
-            .contains("indexer down"));
+            .contains("tip unavailable"));
     }
 }

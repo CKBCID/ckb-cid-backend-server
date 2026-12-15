@@ -42,21 +42,14 @@ mod tests {
     }
 
     #[test]
-    fn below_min_does_not_submit() {
+    fn below_legacy_min_still_submits_under_engine_max() {
+        // Engine BatchPlan has max + handle_size only (no batch_min). A single
+        // Intention under max=2 is still fed and assembled.
         let (rpc, _) = setup(1);
         let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((2, 2)), cfg(), 2);
         let report = loop_.tick();
-        assert_eq!(report.submitted, 0);
-        assert_eq!(loop_.rpc().submitted().len(), 0);
-        assert_eq!(
-            loop_
-                .rpc()
-                .live_cells()
-                .iter()
-                .filter(|c| c.lock().code_hash().as_slice() == CID_CODE)
-                .count(),
-            1
-        );
+        assert_eq!(report.submitted, 1);
+        assert_eq!(loop_.rpc().submitted()[0].inputs().len(), 2); // 1 intention + process
     }
 
     #[test]

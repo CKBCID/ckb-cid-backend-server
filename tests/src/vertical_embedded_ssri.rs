@@ -10,6 +10,7 @@ mod tests {
     use cid_backend_core::process::ProcessResolver;
     use cid_backend_core::rpc::script_hash32;
     use cid_backend_core::ssri::{EmbeddedSsri, SsriError, SsriHost};
+    use cid_intention_filter::{BatchPlan, HandleRequest};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload};
     use ckb_types::prelude::*;
@@ -57,22 +58,28 @@ mod tests {
     }
 
     impl SsriHost for RecordingSsri {
-        fn filter(&self, binary: &[u8], request: &[u8]) -> Result<Vec<i8>, SsriError> {
-            self.inner.filter(binary, request)
+        fn new_context(&self, binary: &[u8]) -> Result<Vec<u8>, SsriError> {
+            self.inner.new_context(binary)
         }
 
-        fn get_batch_bounds(&self, binary: &[u8]) -> Result<(u32, u32), SsriError> {
-            self.inner.get_batch_bounds(binary)
+        fn get_batch_plan(&self, binary: &[u8]) -> Result<BatchPlan, SsriError> {
+            self.inner.get_batch_plan(binary)
+        }
+
+        fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+            self.inner.handle(binary, request)
         }
 
         fn assemble(
             &self,
             binary: &[u8],
-            draft_tx: &[u8],
+            context: &[u8],
             host: MockHost,
-        ) -> Result<AssembledTx, SsriError> {
-            let assembled = self.inner.assemble(binary, draft_tx, host)?;
-            *self.last.lock().unwrap() = Some(assembled.as_molecule_bytes().to_vec());
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            let assembled = self.inner.assemble(binary, context, host)?;
+            if let Some(ref tx) = assembled {
+                *self.last.lock().unwrap() = Some(tx.as_molecule_bytes().to_vec());
+            }
             Ok(assembled)
         }
     }

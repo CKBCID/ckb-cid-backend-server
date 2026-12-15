@@ -13,6 +13,7 @@ mod tests {
     use crate::scripted_ssri::ScriptedSsri;
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refund_keeps_exact_capacity_no_process_fee() {
         let rpc = FakeRpc::new();
         rpc.insert_cell(code_cell(0xA0, PROC_CODE_ARGS, FIXTURE_ELF.to_vec()));
@@ -79,6 +80,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refunds_use_the_configured_cid_fee_mode() {
         use crate::helpers::intention_cell_with_lock;
         use cid_backend_core::{fee_for_size, tx_size_in_block, CidLockIdentity};
@@ -134,6 +136,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn unaffordable_filter_refund_does_not_suppress_an_affordable_refund() {
         use cid_backend_core::DEFAULT_FEE_RATE;
         use cid_protocol::XUDT_CODE_HASH;
@@ -182,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn refund_fee_unaffordable_does_not_isolate_or_cache_reject() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 
@@ -220,6 +224,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn below_min_filter_refund_refreshes_its_verdict_after_drop() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 
@@ -293,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn filter_refund_dry_run_reject_does_not_isolate_or_repeat_dry_run() {
         use cid_backend_core::{DEFAULT_FEE_RATE, MAX_FEE_RATE};
 
