@@ -257,9 +257,7 @@ impl ProcessWorker {
             return Err(StartBatchError::WorkerDead);
         }
         let mut slot = self.pending.lock().expect("pending batch");
-        *slot = Some(PendingBatch {
-            reply: reply_rx,
-        });
+        *slot = Some(PendingBatch { reply: reply_rx });
         Ok(())
     }
 

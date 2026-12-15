@@ -1,13 +1,14 @@
 use crate::fee::{
-    allocate_refund_fee_cuts, cell_occupied_capacity, refund_fee_budget, required_fee,
-    tx_size_in_block, with_capacity, FeeGuard, RefundFeeMode,
+    allocate_refund_fee_cuts, cell_occupied_capacity, process_min_capacity, refund_fee_budget,
+    required_fee, tx_size_in_block, with_capacity, FeeGuard, RefundFeeMode,
 };
 use crate::process::ResolvedProcess;
 use crate::rpc::script_hash32;
 use crate::scan::ScannedIntention;
+use cid_process_example_policy::fee_from_tx_molecule_len;
 use cid_process_executor::AssembledTx;
 use ckb_types::core::TransactionView;
-use ckb_types::packed::{CellDep, CellInput, CellOutput, Script};
+use ckb_types::packed::{CellDep, CellInput, CellOutput, RawTransaction, Script, Transaction};
 use ckb_types::prelude::*;
 use std::fmt;
 
@@ -145,21 +146,104 @@ pub fn validate_assembled_tx(
         }
     }
 
-    // Intention inputs that appear must have been fed this round. Unspent fed
-    // Intentions are allowed (Process may select a subset).
-    for op in &inputs {
-        if op.as_slice() == process.live_cell.out_point.as_slice() {
-            continue;
-        }
-        let fed_hit = fed.iter().any(|i| i.out_point.as_slice() == op.as_slice());
-        if fed_hit {
-            continue;
-        }
-        // Extra non-intention funding is checked by prepare_execution.
-        let _ = fed_hit;
-    }
+    // Intention inputs that appear must have been fed this round; unspent fed
+    // Intentions are allowed (Process may select a subset). Extra non-intention
+    // funding and unfed Intention smuggling are checked by prepare_execution.
+    let _ = (inputs, fed);
 
     Ok(())
+}
+
+/// After host-side `cell_deps` merge, top up Process recreate fee so the final
+/// molecule size still meets the guest fee rate. Capacity is fixed-width, so
+/// adjusting recreate capacity does not change molecule length again.
+///
+/// Keeps the current merge behavior; does not decide whether host or guest
+/// "owns" cell_deps — only corrects underpayment introduced by the merge.
+pub fn adjust_fee_after_merged_cell_deps(
+    assembled: &AssembledTx,
+    process: &ResolvedProcess,
+) -> Result<AssembledTx, AssembleError> {
+    let process_op = &process.live_cell.out_point;
+    let spends_process = assembled
+        .inputs
+        .iter()
+        .any(|i| i.previous_output().as_slice() == process_op.as_slice());
+    if !spends_process {
+        return Ok(assembled.clone());
+    }
+
+    let required = fee_from_tx_molecule_len(assembled.as_molecule_bytes().len() as u64);
+    let process_cap = process.live_cell.capacity();
+    let proc_lock = process.live_cell.lock();
+
+    let idx = assembled
+        .outputs
+        .iter()
+        .position(|out| {
+            let type_ok = out
+                .type_()
+                .to_opt()
+                .map(|t| script_hash32(&t) == process.type_hash)
+                .unwrap_or(false);
+            type_ok && out.lock().as_slice() == proc_lock.as_slice()
+        })
+        .ok_or_else(|| {
+            AssembleError::InvalidAssembled(
+                "missing process recreate output with matching TYPE_ID type hash and lock".into(),
+            )
+        })?;
+
+    let recreate = &assembled.outputs[idx];
+    let recreate_cap: u64 = recreate.capacity().unpack();
+    let data = assembled
+        .outputs_data
+        .get(idx)
+        .map(|d| d.as_slice())
+        .unwrap_or(&[]);
+    let min_cap = process_min_capacity(recreate, data).ok_or_else(|| {
+        AssembleError::InvalidAssembled("process recreate occupied capacity overflow".into())
+    })?;
+
+    let already_paid = process_cap.saturating_sub(recreate_cap);
+    if already_paid >= required {
+        return Ok(assembled.clone());
+    }
+    let need = required - already_paid;
+    let new_cap = recreate_cap.checked_sub(need).ok_or_else(|| {
+        AssembleError::InvalidAssembled(format!(
+            "fee after cell_deps merge underflows recreate (need {need}, have {recreate_cap})"
+        ))
+    })?;
+    if new_cap < min_cap {
+        return Err(AssembleError::InvalidAssembled(format!(
+            "fee after cell_deps merge leaves recreate below occupied ({new_cap} < {min_cap})"
+        )));
+    }
+
+    let mut outputs = assembled.outputs.clone();
+    outputs[idx] = with_capacity(&outputs[idx], new_cap);
+    let tx = Transaction::new_builder()
+        .raw(
+            RawTransaction::new_builder()
+                .inputs(assembled.inputs.clone().pack())
+                .outputs(outputs.pack())
+                .outputs_data(
+                    assembled
+                        .outputs_data
+                        .iter()
+                        .map(|d| d.as_slice().pack())
+                        .pack(),
+                )
+                .cell_deps(assembled.cell_deps.clone().pack())
+                .header_deps(assembled.header_deps.clone().pack())
+                .build(),
+        )
+        .witnesses(assembled.witnesses.clone().pack())
+        .build();
+    AssembledTx::from_bytes(tx.as_slice()).map_err(|e| {
+        AssembleError::InvalidAssembled(format!("rebuild after cell_deps fee adjust: {e}"))
+    })
 }
 
 fn finish(
@@ -336,7 +420,9 @@ mod tests {
     use crate::scan::ScannedIntention;
     use cid_protocol::{CidArgs, Payload, Script as CidScript};
     use ckb_types::core::ScriptHashType;
-    use ckb_types::packed::{Byte32, Bytes, OutPoint, RawTransaction, Script, Transaction};
+    use ckb_types::packed::{
+        Byte32, Bytes, CellDep, OutPoint, RawTransaction, Script, Transaction,
+    };
 
     fn pack_assembled(
         inputs: Vec<CellInput>,
@@ -586,5 +672,40 @@ mod tests {
         assert_eq!(code, user_lock().code_hash);
         assert!(out.type_().to_opt().is_none());
         assert!(tx.header_deps().is_empty());
+    }
+
+    #[test]
+    fn adjust_fee_after_merged_cell_deps_tops_up_recreate() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let intent = intention(1, proc.type_hash, 100_000_000_000);
+        // Guest-sized recreate as if fee were 0 — underpays once cell_deps grow the molecule.
+        let inputs = vec![
+            cell_input(&intent.out_point),
+            cell_input(&proc.live_cell.out_point),
+        ];
+        let recreate = with_capacity(&proc.live_cell.output, proc.live_cell.capacity());
+        let outputs = vec![beneficiary(intent.capacity), recreate];
+        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
+        let dep = CellDep::new_builder()
+            .out_point(
+                OutPoint::new_builder()
+                    .tx_hash(Byte32::from_slice(&[0xDEu8; 32]).unwrap())
+                    .index(0u32.pack())
+                    .build(),
+            )
+            .build();
+        let merged = assembled.with_merged_cell_deps(&[dep]);
+        let before_len = merged.as_molecule_bytes().len() as u64;
+        let required = fee_from_tx_molecule_len(before_len);
+        assert!(required > 0);
+
+        let adjusted = adjust_fee_after_merged_cell_deps(&merged, &proc).expect("fee adjust");
+        assert_eq!(
+            adjusted.as_molecule_bytes().len(),
+            merged.as_molecule_bytes().len(),
+            "capacity is fixed-width; molecule length must stay stable"
+        );
+        let recreate_cap: u64 = adjusted.outputs[1].capacity().unpack();
+        assert_eq!(proc.live_cell.capacity() - recreate_cap, required);
     }
 }

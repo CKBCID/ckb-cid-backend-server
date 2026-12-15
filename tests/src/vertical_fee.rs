@@ -1,4 +1,5 @@
-//! The guest pays DigestOk fees; the backend applies the configured fee policy to authorized refunds.
+//! DigestOk fees follow the guest rate; after host `cell_deps` merge the daemon
+//! tops up Process recreate capacity. Authorized refunds use the configured fee policy.
 
 #[cfg(test)]
 mod tests {
@@ -51,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_ok_fee_guard_is_none_passthrough() {
+    fn digest_ok_tops_up_fee_after_cell_deps_merge() {
         let rpc = FakeRpc::new();
         let ts = process_type_script(1);
         let hash = script_hash32(&ts);
@@ -73,9 +74,12 @@ mod tests {
             .collect();
         assert_eq!(caps.len(), 2);
         assert_eq!(caps[1], 100_0000_0000, "beneficiary capacity preserved");
+        // Guest FEE_RATE=1000 → fee = molecule_len + 4 (serialized_size_in_block).
+        let required = (tx.data().as_slice().len() as u64).saturating_add(4);
         assert_eq!(
-            caps[0], 200_0000_0000,
-            "process recreate unchanged (guest owns fee)"
+            caps[0],
+            200_0000_0000 - required,
+            "process recreate pays fee for molecule size after cell_deps merge"
         );
     }
 

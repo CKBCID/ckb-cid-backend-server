@@ -563,7 +563,13 @@ where
                 ) {
                     Ok(feed) => feed,
                     Err(e) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            event = "scan.wrap_failed",
+                            error = %e,
+                        );
                         report.last_error = Some(format!("scan wrap: {e}"));
+                        report.scan_ok = false;
                         continue;
                     }
                 };
@@ -604,10 +610,8 @@ where
                 locks.insert((code, ht, args.to_vec()))
             });
 
-            if items.is_empty() {
-                continue;
-            }
-
+            // Empty feed still reaches assemble: the decided context is final
+            // and Process may return a transaction or none.
             report.isolate_windows += 1;
             self.dispatch_process_batch(hash, &process, items, plan, context, &mut report);
         }
@@ -619,7 +623,6 @@ where
         self.sync_pending_processes();
         report
     }
-
 
     fn refresh_worker_process_code(&mut self) {
         let snapshots: Vec<([u8; 32], crate::type_id::TypeIdIdentity)> = self
@@ -765,11 +768,6 @@ where
                         }
                         worker.with_state_mut(|state| {
                             if let Some(p) = state.submit.pending.remove(&hash_bytes) {
-                                if false {
-                                    // refund priority removed
-                                } else if true {
-                                    // refund priority removed
-                                }
                                 for k in p.consumed {
                                     state.submit.in_flight.remove(&k);
                                 }
@@ -914,7 +912,6 @@ where
             .is_some_and(|worker| worker.with_state(|state| !state.is_process_quarantined(process)))
     }
 
-
     fn wait_all_batches(&mut self, report: &mut TickReport) {
         loop {
             let mut progressed = false;
@@ -928,11 +925,12 @@ where
                 }
             }
             if !progressed {
-                if self.workers.hashes().iter().any(|h| {
-                    self.workers
-                        .get(h)
-                        .is_some_and(|w| w.batch_outstanding())
-                }) {
+                if self
+                    .workers
+                    .hashes()
+                    .iter()
+                    .any(|h| self.workers.get(h).is_some_and(|w| w.batch_outstanding()))
+                {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }

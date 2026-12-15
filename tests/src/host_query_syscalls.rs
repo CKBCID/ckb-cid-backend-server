@@ -410,9 +410,7 @@ mod tests {
         use cid_intention_filter::{HandleRequest, IntentionCell};
 
         let executor = ProcessExecutor::new(bin);
-        let context = executor
-            .new_context()
-            .expect("Process.new_context");
+        let context = executor.new_context().expect("Process.new_context");
         let request = HandleRequest {
             context,
             intentions: vec![IntentionCell {
@@ -421,9 +419,7 @@ mod tests {
                 data: intent.data.clone(),
             }],
         };
-        let context = executor
-            .handle(&request)
-            .expect("Process.handle");
+        let context = executor.handle(&request).expect("Process.handle");
         let assembled = executor
             .assemble(&context, host)
             .expect("Process.assemble via real executor + FakeRpc-seeded MockHost")

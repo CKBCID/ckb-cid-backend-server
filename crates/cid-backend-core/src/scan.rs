@@ -172,6 +172,7 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
         if items.len() >= max as usize {
             break;
         }
+        let page_start = cursor.clone();
         let (page, next): (Vec<IndexedLiveCell>, Vec<u8>) =
             rpc.get_cells_page(&key_bytes, order_u64, PAGE, &cursor)?;
         if page.is_empty() {
@@ -179,6 +180,7 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
             cursor.clear();
             break;
         }
+        let mut stopped_mid_page = false;
         for indexed in page {
             if let Some(item) = decode_one(&indexed.cell) {
                 if intention_process_type_id(&item.protocol_lock(), cid_code_hash)
@@ -188,10 +190,23 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
                 {
                     items.push(item);
                     if items.len() >= max as usize {
+                        // Keep page_start so the next round re-fetches this page;
+                        // already-fed Intentions stay filtered via in_flight.
+                        stopped_mid_page = true;
                         break;
                     }
                 }
             }
+        }
+        if stopped_mid_page {
+            cursor = page_start;
+            break;
+        }
+        // Empty next is normal end-of-scan; a repeated non-empty cursor would hang.
+        if !next.is_empty() && next.as_slice() == page_start.as_slice() {
+            return Err(RpcError::Unavailable(
+                "indexer cursor did not advance after a non-empty page".into(),
+            ));
         }
         cursor = next;
         if cursor.is_empty() {
@@ -314,5 +329,108 @@ mod tests {
             Byte32::from_slice(&[3u8; 32]).unwrap()
         );
         assert_eq!(buckets[1].1.len(), 1);
+    }
+
+    struct PageRpc {
+        /// after-cursor → (page cells, next cursor)
+        pages: std::collections::HashMap<Vec<u8>, (Vec<LiveCell>, Vec<u8>)>,
+    }
+
+    impl HostQueryRpc for PageRpc {
+        fn get_live_cell(&self, _: &OutPoint) -> Result<Option<LiveCell>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+        fn get_block_hash(&self, _: u64) -> Result<Option<[u8; 32]>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+        fn get_header_by_number(&self, _: u64) -> Result<Option<Vec<u8>>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+        fn get_header(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+        fn get_cells_page(
+            &self,
+            _: &[u8],
+            _: u64,
+            _: u32,
+            after: &[u8],
+        ) -> Result<(Vec<IndexedLiveCell>, Vec<u8>), crate::rpc::RpcError> {
+            let (cells, next) = self
+                .pages
+                .get(after)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            let page = cells
+                .into_iter()
+                .map(|cell| IndexedLiveCell {
+                    cell,
+                    block_number: 1,
+                    tx_index: 0,
+                })
+                .collect();
+            Ok((page, next))
+        }
+    }
+
+    #[test]
+    fn scan_keeps_page_cursor_when_max_stops_mid_page() {
+        let process = [0x11; 32];
+        let cid = [0xC1; 32];
+        // One indexer page with 3 matches; max=2 must not advance past the page.
+        let page_cells = vec![
+            cell(1, cid_args(process)),
+            cell(2, cid_args(process)),
+            cell(3, cid_args(process)),
+        ];
+        let rpc = PageRpc {
+            pages: std::collections::HashMap::from([(
+                Vec::new(),
+                (page_cells, b"next-page".to_vec()),
+            )]),
+        };
+        let feed = scan_intentions_for_process(
+            &rpc,
+            &cid,
+            ScriptHashType::Type,
+            &process,
+            Order::Asc,
+            &[],
+            2,
+        )
+        .expect("scan");
+        assert_eq!(feed.items.len(), 2);
+        assert!(
+            feed.next_cursor.is_empty(),
+            "mid-page max must keep the page-start cursor, got {:?}",
+            feed.next_cursor
+        );
+        assert!(!feed.exhausted);
+    }
+
+    #[test]
+    fn scan_errors_when_indexer_cursor_does_not_advance() {
+        let process = [0x11; 32];
+        let cid = [0xC1; 32];
+        let rpc = PageRpc {
+            pages: std::collections::HashMap::from([(
+                b"stuck".to_vec(),
+                (vec![cell(1, cid_args(process))], b"stuck".to_vec()),
+            )]),
+        };
+        let err = scan_intentions_for_process(
+            &rpc,
+            &cid,
+            ScriptHashType::Type,
+            &process,
+            Order::Asc,
+            b"stuck",
+            10,
+        )
+        .expect_err("stuck cursor");
+        assert!(
+            matches!(err, crate::rpc::RpcError::Unavailable(ref m) if m.contains("did not advance")),
+            "{err:?}"
+        );
     }
 }

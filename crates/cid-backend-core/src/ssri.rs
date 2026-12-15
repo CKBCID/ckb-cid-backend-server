@@ -271,9 +271,7 @@ mod tests {
 
     #[test]
     fn empty_binary_is_unusable_not_incompatible() {
-        let err = EmbeddedSsri
-            .get_batch_plan(&[])
-            .expect_err("empty binary");
+        let err = EmbeddedSsri.get_batch_plan(&[]).expect_err("empty binary");
         assert!(matches!(err, SsriError::Unusable(_)));
         let err = EmbeddedSsri
             .assemble(&[0xff; 8], &[], MockHost::new())

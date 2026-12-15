@@ -129,8 +129,8 @@ mod tests {
             .last_assembled()
             .expect("assemble must have recorded molecule bytes");
         let guest = AssembledTx::from_bytes(&assembled).expect("guest assemble molecule");
-        let submitted_tx = AssembledTx::from_bytes(submitted[0].data().as_slice())
-            .expect("submitted molecule");
+        let submitted_tx =
+            AssembledTx::from_bytes(submitted[0].data().as_slice()).expect("submitted molecule");
         assert_eq!(submitted_tx.inputs, guest.inputs);
         assert_eq!(submitted_tx.outputs, guest.outputs);
         assert_eq!(submitted_tx.outputs_data, guest.outputs_data);

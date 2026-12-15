@@ -536,7 +536,13 @@ impl HostQueryRpc for CkbRpc {
             .get("last_cursor")
             .and_then(|c| c.as_str())
             .unwrap_or("");
-        Ok((cells, next.as_bytes().to_vec()))
+        // Indexer uses `"0x"` / empty for end-of-scan; keep opaque non-empty cursors.
+        let next_bytes = if cursor_is_empty(next) {
+            Vec::new()
+        } else {
+            next.as_bytes().to_vec()
+        };
+        Ok((cells, next_bytes))
     }
 }
 
@@ -1282,8 +1288,7 @@ mod tests {
             let mut ctx: StubContext = if request.context.is_empty() {
                 StubContext::default()
             } else {
-                decode_table(&request.context)
-                    .map_err(|e| SsriError::Unusable(format!("{e}")))?
+                decode_table(&request.context).map_err(|e| SsriError::Unusable(format!("{e}")))?
             };
             ctx.intentions.extend(request.intentions.iter().cloned());
             encode_table(&ctx).map_err(|e| SsriError::Unusable(format!("{e}")))
@@ -1322,8 +1327,8 @@ mod tests {
             with_data: Some(true),
             group_by_transaction: None,
         };
-        let key_bytes = serde_molecule::to_vec(&key, false)
-            .map_err(|e| SsriError::Unusable(format!("{e}")))?;
+        let key_bytes =
+            serde_molecule::to_vec(&key, false).map_err(|e| SsriError::Unusable(format!("{e}")))?;
         let page = HostQuery::get_cells(&host, &key_bytes, 0, 16, &[])
             .map_err(|e| SsriError::Unusable(format!("{e:?}")))?;
         let pag: cid_process_executor::Pagination = serde_molecule::from_slice(&page, false)
@@ -1364,11 +1369,7 @@ mod tests {
         let proc = host
             .get_cell(process_op.as_slice())
             .ok_or_else(|| SsriError::Unusable("missing process".into()))?;
-        inputs.push(
-            CellInput::new_builder()
-                .previous_output(process_op)
-                .build(),
-        );
+        inputs.push(CellInput::new_builder().previous_output(process_op).build());
         outputs.push(proc.output.clone());
         outputs_data.push(proc.data.clone());
         let witnesses: Vec<ckb_types::packed::Bytes> =
@@ -2895,7 +2896,10 @@ mod tests {
             HostQueryRpc::get_cells_page(&rpc, &key_bytes, 0, DEFAULT_HOST_QUERY_PAGE_LIMIT, &[])
                 .unwrap();
         assert_eq!(page.len(), 1);
-        assert_eq!(cursor, b"0x");
+        assert!(
+            cursor.is_empty(),
+            "indexer end-of-scan cursor 0x normalizes to empty, got {cursor:?}"
+        );
     }
 
     #[test]

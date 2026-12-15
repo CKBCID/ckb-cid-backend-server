@@ -1,7 +1,8 @@
 //! Process engine round: handle feed → assemble → dry-run / submit.
 
 use crate::assemble::{
-    execution_from_assembled, validate_assembled_tx, AssembleError, ExecutionSkeleton,
+    adjust_fee_after_merged_cell_deps, execution_from_assembled, validate_assembled_tx,
+    AssembleError, ExecutionSkeleton,
 };
 use crate::fee::CidLockIdentity;
 use crate::host_query::HostQueryRpc;
@@ -207,20 +208,37 @@ where
     }
 
     let cells = draft_cells_for_feed(batch, process);
-    let assembled = match ssri.assemble_live(
-        rpc.clone(),
-        &process.binary,
-        &context,
-        &cells,
-        tip,
-    ) {
+    let assembled = match ssri.assemble_live(rpc.clone(), &process.binary, &context, &cells, tip) {
         Ok(None) => {
             tracing::info!(target: LOG_TARGET, event = "assemble.none",
                 process_type_hash = %hex_pref(&hash), fed = batch.len());
             report.skipped += batch.len();
             return (BatchOutcome::SkippedNone, report);
         }
-        Ok(Some(tx)) => tx.with_merged_cell_deps(&cell_deps),
+        Ok(Some(tx)) => {
+            let merged = tx.with_merged_cell_deps(&cell_deps);
+            match adjust_fee_after_merged_cell_deps(&merged, process) {
+                Ok(adjusted) => adjusted,
+                Err(error) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event = "assemble.fee_adjust_failed",
+                        process_type_hash = %hex_pref(&hash),
+                        %error,
+                    );
+                    record_invalid_assembled_reject(
+                        &mut state.lock().expect("process worker state"),
+                        &merged,
+                        batch,
+                        process,
+                        params.execution_code_key,
+                    );
+                    report.last_error = Some(format!("fee after cell_deps: {error}"));
+                    report.skipped += batch.len();
+                    return (BatchOutcome::Continue, report);
+                }
+            }
+        }
         Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
             mark_process_unhealthy(hash, process, state, &mut report);
             report.skipped += batch.len();
@@ -236,8 +254,7 @@ where
                 .lock()
                 .expect("process worker state")
                 .mark_process_unfunded(process);
-            report.last_error =
-                Some("Process assembly failed (exit 37: no fee headroom)".into());
+            report.last_error = Some("Process assembly failed (exit 37: no fee headroom)".into());
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
@@ -273,6 +290,7 @@ where
         Err(PreparationError::Rejected) => {
             record_invalid_assembled_reject(
                 &mut state.lock().expect("process worker state"),
+                &assembled,
                 batch,
                 process,
                 params.execution_code_key,
@@ -291,7 +309,8 @@ where
         }
     };
 
-    if let Some(outcome) = submit_digest(rpc.as_ref(), &params, &lease, batch, &skeleton, &mut report)
+    if let Some(outcome) =
+        submit_digest(rpc.as_ref(), &params, &lease, batch, &skeleton, &mut report)
     {
         return (outcome, report);
     }
@@ -324,7 +343,9 @@ fn submit_digest<R: Rpc>(
         .inputs()
         .into_iter()
         .any(|i| i.previous_output() == process.live_cell.out_point);
-    let intent_ops: Vec<_> = batch.iter().map(|i| i.out_point.clone()).collect();
+    // Rejection fingerprint covers only Intentions the assembled tx spends —
+    // rejecting one subset must not suppress a different fed subset.
+    let intent_ops = spent_intention_ops(skeleton, batch, process);
     let process_op = consumed_process.then(|| process.live_cell.out_point.clone());
     let fp = combo_fingerprint(&intent_ops, process_op.as_ref(), params.execution_code_key);
 
@@ -498,14 +519,54 @@ fn mark_process_unhealthy(
     report.last_error = Some("Process assembly failed (exit 41: ProcessLockArgsInvalid)".into());
 }
 
+fn spent_intention_ops(
+    skeleton: &ExecutionSkeleton,
+    fed: &[ScannedIntention],
+    process: &ResolvedProcess,
+) -> Vec<OutPoint> {
+    let process_op = &process.live_cell.out_point;
+    skeleton
+        .tx
+        .inputs()
+        .into_iter()
+        .map(|i| i.previous_output())
+        .filter(|op| {
+            op != process_op
+                && fed
+                    .iter()
+                    .any(|item| item.out_point.as_slice() == op.as_slice())
+        })
+        .collect()
+}
+
 fn record_invalid_assembled_reject(
     worker: &mut ProcessWorkerState,
+    assembled: &AssembledTx,
     batch: &[ScannedIntention],
     process: &ResolvedProcess,
     execution_code_key: &[u8],
 ) {
-    let ops: Vec<_> = batch.iter().map(|i| i.out_point.clone()).collect();
-    let fp = combo_fingerprint(&ops, Some(&process.live_cell.out_point), execution_code_key);
+    let process_op = &process.live_cell.out_point;
+    let spends_process = assembled
+        .inputs
+        .iter()
+        .any(|i| i.previous_output().as_slice() == process_op.as_slice());
+    let ops: Vec<_> = assembled
+        .inputs
+        .iter()
+        .map(|i| i.previous_output())
+        .filter(|op| {
+            op.as_slice() != process_op.as_slice()
+                && batch
+                    .iter()
+                    .any(|item| item.out_point.as_slice() == op.as_slice())
+        })
+        .collect();
+    let fp = combo_fingerprint(
+        &ops,
+        spends_process.then_some(process_op),
+        execution_code_key,
+    );
     worker.submit.rejected_combos.insert(fp);
 }
 

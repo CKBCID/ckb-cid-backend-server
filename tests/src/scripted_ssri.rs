@@ -262,9 +262,7 @@ impl SsriHost for ScriptedSsri {
                     .map(Some)
                     .map_err(|error| SsriError::Unusable(error.to_string()))
             }
-            Mode::FixedBeneficiary(cap) => {
-                mimic_assemble(&draft_tx, host, Some(*cap)).map(Some)
-            }
+            Mode::FixedBeneficiary(cap) => mimic_assemble(&draft_tx, host, Some(*cap)).map(Some),
         }
     }
 }
@@ -286,8 +284,8 @@ fn find_process_out_point(host: &MockHost) -> Result<OutPoint, SsriError> {
         serde_molecule::to_vec(&key, false).map_err(|e| SsriError::Unusable(format!("{e}")))?;
     let page = HostQuery::get_cells(host, &key_bytes, 0, 16, &[])
         .map_err(|e| SsriError::Unusable(format!("get_cells: {e:?}")))?;
-    let pag: cid_process_executor::Pagination =
-        serde_molecule::from_slice(&page, false).map_err(|e| SsriError::Unusable(format!("{e}")))?;
+    let pag: cid_process_executor::Pagination = serde_molecule::from_slice(&page, false)
+        .map_err(|e| SsriError::Unusable(format!("{e}")))?;
     for obj in pag.objects {
         let op = OutPoint::new_builder()
             .tx_hash(obj.out_point.tx_hash.pack())

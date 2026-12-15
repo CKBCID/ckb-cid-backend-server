@@ -7,7 +7,7 @@ Isolated **dev** chain only. No testnet, mainnet, or public RPC.
 | Component | Pin |
 |-----------|-----|
 | CKB node | `v0.119.0` (matches workspace `ckb-types` 0.119) |
-| Dispatcher / Process example / CID lock | `b2d01e0a5a9760c8ee627633365aa98dd7a99859` |
+| Dispatcher / Process example / CID lock | `e68e838272c6fe6f7c22cdbbb9c316296339a081` |
 
 ## What is HTTP-mock vs real chain
 

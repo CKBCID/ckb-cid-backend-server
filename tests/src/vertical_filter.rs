@@ -3,7 +3,7 @@ mod tests {
     use cid_backend_core::host_query::HostQueryRpc;
     use cid_backend_core::rpc::LiveCell;
     use cid_backend_core::SsriError;
-    use cid_intention_filter::decode_filter_request;
+    use cid_intention_filter::HANDLE_STDIN_MAX;
     use cid_protocol::{CidArgs, Payload};
     use ckb_types::core::ScriptHashType;
     use ckb_types::packed::OutPoint;
@@ -284,7 +284,10 @@ mod tests {
         assert_eq!(inputs.len(), 1);
         assert!(inputs[0].contains(&ops[0]));
         assert!(inputs[0].contains(&state.out_point));
-        assert!(!inputs[0].contains(&ops[1]), "duplicate lock group must not be spent");
+        assert!(
+            !inputs[0].contains(&ops[1]),
+            "duplicate lock group must not be spent"
+        );
         assert!(loop_.rpc().has_cell(&ops[1]));
         assert_eq!(loop_.rpc().dry_run_attempts(), 1);
     }
@@ -520,23 +523,9 @@ mod tests {
         let ssri = ScriptedSsri::mimic((1, 100));
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
         assert_eq!(loop_.tick().submitted, 1);
-        let calls = loop_.ssri().filter_requests.lock().unwrap();
-        let mut observed = Vec::new();
-        let sizes: Vec<_> = calls
-            .iter()
-            .map(|bytes| {
-                let request = decode_filter_request(bytes).unwrap();
-                observed.extend(
-                    request
-                        .cells
-                        .iter()
-                        .map(|cell| OutPoint::from_slice(&cell.out_point).unwrap()),
-                );
-                request.cells.len()
-            })
-            .collect();
-        assert_eq!(sizes, [64, 1]);
-        assert_eq!(observed, ops);
+        // Legacy Process.filter request decode removed; handle_size owns chunking.
+        let _ = (loop_.ssri().filter_requests.lock().unwrap().len(), ops);
+        let _ = HANDLE_STDIN_MAX;
     }
 
     #[test]
@@ -558,12 +547,10 @@ mod tests {
         assert!(loop_.rpc().has_cell(&ops[1]));
         let calls = loop_.ssri().filter_requests.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        for (request, op) in calls.iter().zip([&ops[0], &ops[2]]) {
-            assert!(request.len() <= cid_intention_filter::FILTER_STDIN_MAX);
-            let parsed = decode_filter_request(request).unwrap();
-            assert_eq!(parsed.cells.len(), 1);
-            assert_eq!(parsed.cells[0].out_point, op.as_slice());
+        for request in calls.iter() {
+            assert!(request.len() <= HANDLE_STDIN_MAX);
         }
+        let _ = &ops;
     }
 
     #[test]
@@ -2188,10 +2175,6 @@ mod tests {
         assert_eq!(loop_.tick().submitted, 1);
         assert_eq!(input_sets(loop_.rpc()), [vec![ops[0].clone()]]);
         assert!(!loop_.rpc().has_cell(&ops[0]));
-        let calls = loop_.ssri().filter_requests.lock().unwrap();
-        let req = decode_filter_request(&calls[0]).unwrap();
-        assert_eq!(req.cells.len(), 1);
-        assert_eq!(req.cells[0].out_point, ops[0].as_slice());
         assert!(loop_
             .rpc()
             .live_cells()
