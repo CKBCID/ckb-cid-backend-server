@@ -18,7 +18,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   # Must match workspace.dependencies cid-process-executor / cid-protocol rev.
-  CID_DISPATCHER_REV: 4af651b6a155819ac2f8c0883ed6ed3ca1161062
+  CID_DISPATCHER_REV: 74d464f29c5a193c443b75bc832184942560fee7
 
 jobs:
   test:
