@@ -5,7 +5,7 @@
 # Pin must match workspace.dependencies cid-process-executor / cid-protocol rev.
 set -euo pipefail
 
-PIN="${CID_DISPATCHER_REV:-731c30aed14996fa52d7aaae763168cd472d865a}"
+PIN="${CID_DISPATCHER_REV:-f18621478eacd696ffa26039080010c25963f8e4}"
 CLANG="${CLANG:-clang-18}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${CID_PROCESS_EXAMPLE_PATH:-$ROOT/tests/fixtures/cid_process_example}"
