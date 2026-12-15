@@ -2950,7 +2950,16 @@ mod tests {
             200_0000_0000,
             vec![0xcd, 0xef],
         );
-        let cells = [intention.clone(), state];
+        let cells = [intention.clone(), state.clone()];
+        // Guest assemble discovers Process state via get_cells (TYPE_ID prefix),
+        // then loads outputs through get_live_cell.
+        let state_indexer = json!({
+            "block_number": "0x1",
+            "tx_index": "0x0",
+            "out_point": out_point_json(&state.out_point),
+            "output": output_json(&state.output).unwrap(),
+            "output_data": hex_bytes(&state.data),
+        });
         let url = spawn_mock(Arc::new(move |method, params| match method {
             "get_live_cell" => {
                 assert_eq!(params[1], true);
@@ -2968,6 +2977,14 @@ mod tests {
                         },
                     },
                 }))
+            }
+            "get_cells" => {
+                let script_type = params[0]["script_type"].as_str().unwrap_or("");
+                if script_type == "type" {
+                    Ok(cells_result(vec![state_indexer.clone()]))
+                } else {
+                    Ok(cells_result(vec![]))
+                }
             }
             "get_block_hash" => Ok(json!(hex_bytes(&[0x02; 32]))),
             method => panic!("unexpected RPC method {method}"),
