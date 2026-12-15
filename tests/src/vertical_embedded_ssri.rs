@@ -13,12 +13,13 @@ mod tests {
     use cid_intention_filter::{BatchPlan, HandleRequest};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload};
+    use ckb_types::packed::Transaction;
     use ckb_types::prelude::*;
 
     use crate::fake_rpc::FakeRpc;
     use crate::helpers::{
-        default_loop_config, fixture_process_entry, intention_cell, process_cell,
-        process_type_script, user_lock,
+        default_loop_config, fixture_process_entry, intention_cell, placeholder_code_dep,
+        process_cell, process_type_script, user_lock,
     };
 
     fn load_example_binary() -> Option<Vec<u8>> {
@@ -128,50 +129,27 @@ mod tests {
             .ssri()
             .last_assembled()
             .expect("assemble must have recorded molecule bytes");
-        let guest = AssembledTx::from_bytes(&assembled).expect("guest assemble molecule");
-        let submitted_tx =
-            AssembledTx::from_bytes(submitted[0].data().as_slice()).expect("submitted molecule");
-        assert_eq!(submitted_tx.inputs, guest.inputs);
-        assert_eq!(submitted_tx.outputs_data, guest.outputs_data);
-        assert_eq!(submitted_tx.witnesses, guest.witnesses);
-        assert_eq!(submitted_tx.header_deps, guest.header_deps);
-        assert!(
-            guest.cell_deps.is_empty(),
-            "example Process.assemble leaves cell_deps to the host"
-        );
-        assert!(
-            !submitted_tx.cell_deps.is_empty(),
-            "sequencer must merge resolved execution cell_deps before submit"
-        );
-        let merged = guest.with_merged_cell_deps(&submitted_tx.cell_deps);
-        assert_eq!(submitted_tx.cell_deps, merged.cell_deps);
-        assert_eq!(
-            submitted[0].data().as_slice().len(),
-            merged.as_molecule_bytes().len(),
-            "fee adjust is capacity-only; molecule length stays post-merge size"
-        );
-        // Recreate capacity is topped up for final molecule size (guest sized
-        // fee before deps). Other outputs stay guest-identical.
-        assert_eq!(submitted_tx.outputs.len(), merged.outputs.len());
-        for (i, (got, base)) in submitted_tx
-            .outputs
-            .iter()
-            .zip(merged.outputs.iter())
-            .enumerate()
-        {
-            assert_eq!(got.lock(), base.lock(), "output {i} lock");
-            assert_eq!(got.type_(), base.type_(), "output {i} type");
-            let got_cap: u64 = got.capacity().unpack();
-            let base_cap: u64 = base.capacity().unpack();
-            if i == 0 {
-                assert!(
-                    got_cap <= base_cap,
-                    "process recreate may drop after post-merge fee top-up"
-                );
-            } else {
-                assert_eq!(got_cap, base_cap, "non-process output {i} capacity");
-            }
-        }
+        let guest = Transaction::from_slice(&assembled).expect("guest assemble molecule");
+        assert!(guest.raw().cell_deps().is_empty());
+        // Fallback binary has no on-chain code cell. Only the fixture's
+        // configured code dependency should be added to the guest transaction.
+        let raw = guest
+            .raw()
+            .as_builder()
+            .cell_deps(vec![placeholder_code_dep()].pack())
+            .build();
+        let merged = guest.as_builder().raw(raw).build();
+        let expected_fee = merged.as_slice().len() as u64 + 4;
+        let mut outputs: Vec<_> = merged.raw().outputs().into_iter().collect();
+        outputs[0] = outputs[0]
+            .clone()
+            .as_builder()
+            .capacity((500_0000_0000u64 - expected_fee).pack())
+            .build();
+        let raw = merged.raw().as_builder().outputs(outputs.pack()).build();
+        let expected = merged.as_builder().raw(raw).build();
+        // Includes version, witnesses, dependency order and all non-fee fields.
+        assert_eq!(submitted[0].data().as_slice(), expected.as_slice());
         assert_eq!(
             submitted[0].witnesses().len(),
             submitted[0].inputs().len(),

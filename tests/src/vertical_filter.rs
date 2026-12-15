@@ -576,9 +576,7 @@ mod tests {
             100_0000_0000,
             vec![],
         ));
-        let ssri = ScriptedSsri::mimic((1, 1))
-            .with_filter(|_| Ok(vec![0, 1]))
-            .with_added_input(ops[1].clone());
+        let ssri = ScriptedSsri::mimic((1, 1)).with_added_input(ops[1].clone());
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
 
         assert_eq!(loop_.tick().submitted, 0);
@@ -587,7 +585,40 @@ mod tests {
         assert_eq!(loop_.tick().submitted, 1);
         assert_eq!(
             input_sets(loop_.rpc()),
-            [vec![ops[0].clone(), state.out_point, funding]]
+            [vec![ops[1].clone(), state.out_point, funding]]
+        );
+    }
+
+    #[test]
+    fn changed_funding_retries_the_same_intention_without_debiting_state() {
+        let (rpc, state, ops) = chain(1);
+        for tag in [2, 3] {
+            rpc.insert_cell(live_cell(
+                out_point(tag, 0),
+                lock_script([0x44; 32], ScriptHashType::Type, vec![0xAA]),
+                None,
+                100_0000_0000,
+                vec![],
+            ));
+        }
+        rpc.inject_dry_run_reject_once();
+        let ssri = ScriptedSsri::mimic((1, 1)).with_added_input(out_point(2, 0));
+        let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
+        assert_eq!(loop_.tick().submitted, 0);
+        assert_eq!(loop_.tick().submitted, 0);
+        assert_eq!(
+            loop_.rpc().dry_run_attempts(),
+            1,
+            "identical rejection cached"
+        );
+        loop_.ssri().set_added_input(out_point(3, 0));
+        assert_eq!(loop_.tick().submitted, 1);
+        assert_eq!(loop_.rpc().dry_run_attempts(), 2);
+        let tx = &loop_.rpc().submitted()[0];
+        assert_eq!(tx.outputs().get(0).unwrap(), state.output);
+        assert_eq!(
+            input_sets(loop_.rpc()),
+            [vec![ops[0].clone(), state.out_point, out_point(3, 0)]]
         );
     }
 

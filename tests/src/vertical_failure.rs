@@ -28,6 +28,21 @@ mod tests {
     }
 
     #[test]
+    fn process_resolution_unavailable_fails_readiness_but_missing_state_does_not() {
+        let rpc = FakeRpc::new();
+        rpc.fail_type_script_queries();
+        let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 26);
+        let failed = loop_.tick();
+        assert!(!failed.scan_ok);
+        assert!(failed
+            .last_error
+            .unwrap()
+            .contains("Process resolution unavailable"));
+        loop_.rpc().restore_type_script_queries();
+        assert!(loop_.tick().scan_ok);
+    }
+
+    #[test]
     fn unavailable_submit_retries_after_node_reports_it_missing() {
         let rpc = FakeRpc::new();
         let ts = process_type_script(26);

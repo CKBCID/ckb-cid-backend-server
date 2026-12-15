@@ -8,7 +8,7 @@ use crate::scan::ScannedIntention;
 use cid_process_example_policy::fee_from_tx_molecule_len;
 use cid_process_executor::AssembledTx;
 use ckb_types::core::TransactionView;
-use ckb_types::packed::{CellDep, CellInput, CellOutput, RawTransaction, Script, Transaction};
+use ckb_types::packed::{CellDep, CellInput, CellOutput, Script, Transaction};
 use ckb_types::prelude::*;
 use std::fmt;
 
@@ -154,18 +154,13 @@ pub fn validate_assembled_tx(
     Ok(())
 }
 
-/// After host-side `cell_deps` merge, set Process recreate so
-/// `process_cap - recreate == fee_from_tx_molecule_len(final_molecule)`.
-/// Capacity is fixed-width, so one adjust pass is length-stable.
-///
-/// Idempotent: if recreate already pays at least the final-size fee (e.g. a
-/// host that already applied the same correction), this is a no-op — it never
-/// raises capacity or double-subtracts. The dispatcher calculator applies the
-/// same post-merge rule on its path; the example guest still sizes fee before
-/// deps, so the sequencer must keep this adjust after merge.
+/// Cover only the remaining final-size fee from a spent Process state.
+/// Input capacity includes every selected intention and verified funding input.
+/// Changing a fixed-width capacity preserves size, so a second pass is a no-op.
 pub fn adjust_fee_after_merged_cell_deps(
     assembled: &AssembledTx,
     process: &ResolvedProcess,
+    input_capacity: u128,
 ) -> Result<AssembledTx, AssembleError> {
     let process_op = &process.live_cell.out_point;
     let spends_process = assembled
@@ -177,7 +172,21 @@ pub fn adjust_fee_after_merged_cell_deps(
     }
 
     let required = fee_from_tx_molecule_len(assembled.as_molecule_bytes().len() as u64);
-    let process_cap = process.live_cell.capacity();
+    let output_capacity: u128 = assembled
+        .outputs
+        .iter()
+        .map(|output| {
+            let capacity: u64 = output.capacity().unpack();
+            u128::from(capacity)
+        })
+        .sum();
+    let paid = input_capacity.checked_sub(output_capacity).ok_or_else(|| {
+        AssembleError::InvalidAssembled("output capacity exceeds input capacity".into())
+    })?;
+    if paid >= u128::from(required) {
+        return Ok(assembled.clone());
+    }
+    let deficit = required - paid as u64;
     let proc_lock = process.live_cell.lock();
 
     let idx = assembled
@@ -208,13 +217,9 @@ pub fn adjust_fee_after_merged_cell_deps(
         AssembleError::InvalidAssembled("process recreate occupied capacity overflow".into())
     })?;
 
-    let already_paid = process_cap.saturating_sub(recreate_cap);
-    if already_paid >= required {
-        return Ok(assembled.clone());
-    }
-    let new_cap = process_cap.checked_sub(required).ok_or_else(|| {
+    let new_cap = recreate_cap.checked_sub(deficit).ok_or_else(|| {
         AssembleError::InvalidAssembled(format!(
-            "fee after cell_deps merge underflows recreate (need {required}, process {process_cap})"
+            "fee after cell_deps merge underflows recreate (need {deficit}, have {recreate_cap})"
         ))
     })?;
     if new_cap < min_cap {
@@ -225,28 +230,10 @@ pub fn adjust_fee_after_merged_cell_deps(
 
     let mut outputs = assembled.outputs.clone();
     outputs[idx] = with_capacity(&outputs[idx], new_cap);
-    let version = Transaction::from_slice(assembled.as_molecule_bytes())
-        .map(|tx| tx.raw().version())
-        .unwrap_or_default();
-    let tx = Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .version(version)
-                .inputs(assembled.inputs.clone().pack())
-                .outputs(outputs.pack())
-                .outputs_data(
-                    assembled
-                        .outputs_data
-                        .iter()
-                        .map(|d| d.as_slice().pack())
-                        .pack(),
-                )
-                .cell_deps(assembled.cell_deps.clone().pack())
-                .header_deps(assembled.header_deps.clone().pack())
-                .build(),
-        )
-        .witnesses(assembled.witnesses.clone().pack())
-        .build();
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes())
+        .map_err(|e| AssembleError::InvalidAssembled(format!("{e:?}")))?;
+    let raw = tx.raw().as_builder().outputs(outputs.pack()).build();
+    let tx = tx.as_builder().raw(raw).build();
     AssembledTx::from_bytes(tx.as_slice()).map_err(|e| {
         AssembleError::InvalidAssembled(format!("rebuild after cell_deps fee adjust: {e}"))
     })
@@ -684,14 +671,22 @@ mod tests {
     fn adjust_fee_after_merged_cell_deps_tops_up_recreate() {
         let proc = process([0xAB; 32], 200_000_000_000);
         let intent = intention(1, proc.type_hash, 100_000_000_000);
-        // Guest-sized recreate as if fee were 0 — underpays once cell_deps grow the molecule.
+        // Reserve the pre-merge fee, as the example guest does.
         let inputs = vec![
             cell_input(&intent.out_point),
             cell_input(&proc.live_cell.out_point),
         ];
-        let recreate = with_capacity(&proc.live_cell.output, proc.live_cell.capacity());
-        let outputs = vec![beneficiary(intent.capacity), recreate];
-        let assembled = pack_assembled(inputs, outputs, vec![vec![], proc.live_cell.data.clone()]);
+        let build = |fee: u64| {
+            let recreate = with_capacity(&proc.live_cell.output, proc.live_cell.capacity() - fee);
+            let outputs = vec![beneficiary(intent.capacity), recreate];
+            pack_assembled(
+                inputs.clone(),
+                outputs,
+                vec![vec![], proc.live_cell.data.clone()],
+            )
+        };
+        let reserved = fee_from_tx_molecule_len(build(0).as_molecule_bytes().len() as u64);
+        let assembled = build(reserved);
         let dep = CellDep::new_builder()
             .out_point(
                 OutPoint::new_builder()
@@ -703,9 +698,11 @@ mod tests {
         let merged = assembled.with_merged_cell_deps(&[dep]);
         let before_len = merged.as_molecule_bytes().len() as u64;
         let required = fee_from_tx_molecule_len(before_len);
-        assert!(required > 0);
+        assert!(required > reserved);
 
-        let adjusted = adjust_fee_after_merged_cell_deps(&merged, &proc).expect("fee adjust");
+        let total = u128::from(proc.live_cell.capacity()) + u128::from(intent.capacity);
+        let adjusted =
+            adjust_fee_after_merged_cell_deps(&merged, &proc, total).expect("fee adjust");
         assert_eq!(
             adjusted.as_molecule_bytes().len(),
             merged.as_molecule_bytes().len(),
@@ -713,5 +710,52 @@ mod tests {
         );
         let recreate_cap: u64 = adjusted.outputs[1].capacity().unpack();
         assert_eq!(proc.live_cell.capacity() - recreate_cap, required);
+        let again = adjust_fee_after_merged_cell_deps(&adjusted, &proc, total).unwrap();
+        assert_eq!(again.as_molecule_bytes(), adjusted.as_molecule_bytes());
+    }
+
+    #[test]
+    fn funding_change_pays_all_or_part_of_the_fee() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let funding = intention(2, proc.type_hash, 100_000_000_000);
+        let build = |paid| {
+            pack_assembled(
+                vec![
+                    cell_input(&proc.live_cell.out_point),
+                    cell_input(&funding.out_point),
+                ],
+                vec![
+                    proc.live_cell.output.clone(),
+                    beneficiary(funding.capacity - paid),
+                ],
+                vec![proc.live_cell.data.clone(), vec![]],
+            )
+        };
+        let required = fee_from_tx_molecule_len(build(0).as_molecule_bytes().len() as u64);
+        let total = u128::from(proc.live_cell.capacity()) + u128::from(funding.capacity);
+        for paid in [required - 1, required, required + 1] {
+            let tx = build(paid);
+            let adjusted = adjust_fee_after_merged_cell_deps(&tx, &proc, total).unwrap();
+            let cap: u64 = adjusted.outputs[0].capacity().unpack();
+            assert_eq!(
+                cap,
+                proc.live_cell.capacity() - required.saturating_sub(paid)
+            );
+            assert_eq!(adjusted.outputs[1], tx.outputs[1]);
+        }
+    }
+
+    #[test]
+    fn fee_adjustment_skips_transactions_without_process_state() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let intent = intention(1, proc.type_hash, 100_000_000_000);
+        let tx = pack_assembled(
+            vec![cell_input(&intent.out_point)],
+            vec![beneficiary(intent.capacity)],
+            vec![vec![]],
+        );
+        let adjusted =
+            adjust_fee_after_merged_cell_deps(&tx, &proc, intent.capacity.into()).unwrap();
+        assert_eq!(tx.as_molecule_bytes(), adjusted.as_molecule_bytes());
     }
 }

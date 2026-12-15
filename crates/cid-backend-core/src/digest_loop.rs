@@ -487,6 +487,13 @@ where
                 .with_state_mut(|state| state.resolver.resolve(self.rpc.as_ref(), &hash, cid))
             {
                 Ok(Some(process)) => process,
+                Err(RpcError::Unavailable(error)) => {
+                    tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
+                        process_type_hash = %hex_pref(&hash), %error);
+                    report.scan_ok = false;
+                    report.last_error = Some(format!("Process resolution unavailable: {error}"));
+                    continue;
+                }
                 result => {
                     tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
                         process_type_hash = %hex_pref(&hash), error = ?result.err());

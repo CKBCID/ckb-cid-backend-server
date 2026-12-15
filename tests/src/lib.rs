@@ -19,7 +19,6 @@ pub mod vertical_submit_pending;
 pub mod vertical_type_id_deps;
 
 #[test]
-#[ignore = "engine tick has no same-tick isolation/subset search"]
 fn contract_builders_default_to_the_workspace_revision() {
     let protocol = include_str!("../../Cargo.toml")
         .lines()

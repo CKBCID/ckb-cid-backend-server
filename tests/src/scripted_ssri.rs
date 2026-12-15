@@ -34,6 +34,7 @@ pub struct ScriptedSsri {
 
 pub enum Mode {
     MimicExample,
+    AssembleNone,
     AlwaysIncompatible(i8),
     Unusable,
     FixedBeneficiary(u64),
@@ -239,6 +240,7 @@ impl SsriHost for ScriptedSsri {
         match &self.mode {
             Mode::AlwaysIncompatible(c) => Err(SsriError::Incompatible(*c)),
             Mode::Unusable => Err(SsriError::Unusable("scripted".into())),
+            Mode::AssembleNone => Ok(None),
             Mode::MimicExample => {
                 let assembled = mimic_assemble(&draft_tx, host, None)?;
                 let Some((op, intention)) = &*self.additional_input.lock().unwrap() else {

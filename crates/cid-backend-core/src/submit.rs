@@ -19,10 +19,7 @@ pub struct SubmitState {
     /// Legacy outpoint skip set. SubmitRejected no longer writes here: a
     /// transaction-level reject cannot prove an individual Intention is invalid.
     pub rejected: HashSet<Vec<u8>>,
-    /// Intention-set (+ Process outpoint when the tx spends Process) plus the
-    /// tick's Type-ID execution code identity that got `SubmitRejected`.
-    /// Identical combos are not resubmitted while that code snapshot is live.
-    /// A new Process outpoint **or** Type-ID code outpoint is a new combo.
+    /// Rejected packed transactions (including witnesses), scoped to execution code.
     pub rejected_combos: HashSet<Vec<u8>>,
     /// Acknowledged or ambiguous tx hash bytes → consumed outpoints treated as in-flight
     /// until the tx is dropped or reaches confirmation depth.
@@ -131,11 +128,13 @@ pub fn submit_execution<R: Rpc>(
     result
 }
 
-/// Ordered Intention outpoints, optional Process state outpoint, and the
-/// Type-ID execution code identity for this tick. Used to skip resubmitting an
-/// identical combo after `SubmitRejected` without blaming one input. When
-/// Process (or other Type-ID) **code** cells upgrade, `execution_code_key`
-/// changes so a previously rejected combo can be retried under the new guest.
+/// The raw CKB transaction hash excludes witnesses, which can fix a rejection.
+pub(crate) fn transaction_fingerprint(molecule: &[u8], execution_code_key: &[u8]) -> Vec<u8> {
+    let hash = ckb_types::packed::CellOutput::calc_data_hash(molecule);
+    [hash.as_slice(), execution_code_key].concat()
+}
+
+/// Legacy input-only key, unsuitable for transaction-level rejection caching.
 pub fn combo_fingerprint(
     intentions: &[OutPoint],
     process: Option<&OutPoint>,
@@ -166,4 +165,26 @@ pub fn execution_code_key(type_id_outpoints: &[OutPoint]) -> Vec<u8> {
         buf.extend(out_point_key(op));
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ckb_types::packed::Transaction;
+
+    #[test]
+    fn rejection_key_includes_witnesses_and_execution_code() {
+        let make_tx = |byte: u8| {
+            let witness: ckb_types::packed::Bytes = vec![byte].pack();
+            Transaction::new_builder()
+                .witnesses(vec![witness].pack())
+                .build()
+        };
+        let first = make_tx(1);
+        let second = make_tx(2);
+        assert_eq!(first.raw().as_slice(), second.raw().as_slice());
+        let key = transaction_fingerprint(first.as_slice(), &[1]);
+        assert_ne!(key, transaction_fingerprint(second.as_slice(), &[1]));
+        assert_ne!(key, transaction_fingerprint(first.as_slice(), &[2]));
+    }
 }

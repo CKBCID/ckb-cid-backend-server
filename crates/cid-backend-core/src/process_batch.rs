@@ -13,7 +13,7 @@ use crate::ssri::{
     draft_cell_deps_for_batch, draft_cells_for_feed, handle_intentions, intention_draft_cell,
     SsriError, SsriHost, PROCESS_LOCK_ARGS_INVALID, STATE_CAPACITY_INSUFFICIENT,
 };
-use crate::submit::{combo_fingerprint, dry_run_gate, submit_execution, DryRunGate};
+use crate::submit::{dry_run_gate, submit_execution, transaction_fingerprint, DryRunGate};
 use crate::type_id::TYPE_ID_CODE_HASH;
 use crate::worker_commands::{Submission, WorkerCommands};
 use crate::workers::ProcessWorkerState;
@@ -215,30 +215,7 @@ where
             report.skipped += batch.len();
             return (BatchOutcome::SkippedNone, report);
         }
-        Ok(Some(tx)) => {
-            let merged = tx.with_merged_cell_deps(&cell_deps);
-            match adjust_fee_after_merged_cell_deps(&merged, process) {
-                Ok(adjusted) => adjusted,
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        event = "assemble.fee_adjust_failed",
-                        process_type_hash = %hex_pref(&hash),
-                        %error,
-                    );
-                    record_invalid_assembled_reject(
-                        &mut state.lock().expect("process worker state"),
-                        &merged,
-                        batch,
-                        process,
-                        params.execution_code_key,
-                    );
-                    report.last_error = Some(format!("fee after cell_deps: {error}"));
-                    report.skipped += batch.len();
-                    return (BatchOutcome::Continue, report);
-                }
-            }
-        }
+        Ok(Some(tx)) => tx.with_merged_cell_deps(&cell_deps),
         Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
             mark_process_unhealthy(hash, process, state, &mut report);
             report.skipped += batch.len();
@@ -287,14 +264,16 @@ where
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
-        Err(PreparationError::Rejected) => {
-            record_invalid_assembled_reject(
-                &mut state.lock().expect("process worker state"),
-                &assembled,
-                batch,
-                process,
-                params.execution_code_key,
-            );
+        Err(PreparationError::Rejected(error)) => {
+            report.last_error = Some(error.to_string());
+            let fp =
+                transaction_fingerprint(assembled.as_molecule_bytes(), params.execution_code_key);
+            state
+                .lock()
+                .expect("process worker state")
+                .submit
+                .rejected_combos
+                .insert(fp);
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
@@ -343,11 +322,7 @@ fn submit_digest<R: Rpc>(
         .inputs()
         .into_iter()
         .any(|i| i.previous_output() == process.live_cell.out_point);
-    // Rejection fingerprint covers only Intentions the assembled tx spends —
-    // rejecting one subset must not suppress a different fed subset.
-    let intent_ops = spent_intention_ops(skeleton, batch, process);
-    let process_op = consumed_process.then(|| process.live_cell.out_point.clone());
-    let fp = combo_fingerprint(&intent_ops, process_op.as_ref(), params.execution_code_key);
+    let fp = transaction_fingerprint(skeleton.tx.data().as_slice(), params.execution_code_key);
 
     {
         let worker = state.lock().expect("process worker state");
@@ -435,7 +410,7 @@ fn submit_digest<R: Rpc>(
 }
 
 enum PreparationError {
-    Rejected,
+    Rejected(AssembleError),
     UnsafeFunding,
     NonLiveInput(OutPoint),
     InputLookup(RpcError),
@@ -449,21 +424,25 @@ fn prepare_execution(
     max_size: usize,
     cid_locks: &[CidLockIdentity],
 ) -> Result<ExecutionSkeleton, PreparationError> {
-    let skeleton = validate_assembled_tx(assembled, fed, process, max_size)
-        .and_then(|()| execution_from_assembled(assembled))
-        .map_err(|error| {
-            let reason = match error {
-                AssembleError::SizeLimit { .. } => "size_limit",
-                _ => "guest_tx",
-            };
-            tracing::warn!(target: LOG_TARGET, event = "assemble.invalid", reason, %error);
-            PreparationError::Rejected
-        })?;
+    validate_assembled_tx(assembled, fed, process, max_size).map_err(|error| {
+        let reason = match error {
+            AssembleError::SizeLimit { .. } => "size_limit",
+            _ => "guest_tx",
+        };
+        tracing::warn!(target: LOG_TARGET, event = "assemble.invalid", reason, %error);
+        PreparationError::Rejected(error)
+    })?;
 
     // Extra funding: live, and must not smuggle unfed Intention / foreign Process state.
-    for input in skeleton.tx.inputs().into_iter() {
+    let mut input_capacity = 0u128;
+    for input in &assembled.inputs {
         let op = input.previous_output();
-        if op == process.live_cell.out_point || fed.iter().any(|item| item.out_point == op) {
+        if op == process.live_cell.out_point {
+            input_capacity += u128::from(process.live_cell.capacity());
+            continue;
+        }
+        if let Some(item) = fed.iter().find(|item| item.out_point == op) {
+            input_capacity += u128::from(item.capacity);
             continue;
         }
         let Some(cell) = rpc
@@ -499,8 +478,14 @@ fn prepare_execution(
                 reason = "unselected_intention", out_point = ?op);
             return Err(PreparationError::UnsafeFunding);
         }
+        input_capacity += u128::from(cell.capacity());
     }
-    Ok(skeleton)
+    adjust_fee_after_merged_cell_deps(assembled, process, input_capacity)
+        .and_then(|adjusted| execution_from_assembled(&adjusted))
+        .map_err(|error| {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.fee_adjust_failed", %error);
+            PreparationError::Rejected(error)
+        })
 }
 
 fn mark_process_unhealthy(
@@ -517,57 +502,6 @@ fn mark_process_unhealthy(
         .expect("process worker state")
         .quarantine_process(process);
     report.last_error = Some("Process assembly failed (exit 41: ProcessLockArgsInvalid)".into());
-}
-
-fn spent_intention_ops(
-    skeleton: &ExecutionSkeleton,
-    fed: &[ScannedIntention],
-    process: &ResolvedProcess,
-) -> Vec<OutPoint> {
-    let process_op = &process.live_cell.out_point;
-    skeleton
-        .tx
-        .inputs()
-        .into_iter()
-        .map(|i| i.previous_output())
-        .filter(|op| {
-            op != process_op
-                && fed
-                    .iter()
-                    .any(|item| item.out_point.as_slice() == op.as_slice())
-        })
-        .collect()
-}
-
-fn record_invalid_assembled_reject(
-    worker: &mut ProcessWorkerState,
-    assembled: &AssembledTx,
-    batch: &[ScannedIntention],
-    process: &ResolvedProcess,
-    execution_code_key: &[u8],
-) {
-    let process_op = &process.live_cell.out_point;
-    let spends_process = assembled
-        .inputs
-        .iter()
-        .any(|i| i.previous_output().as_slice() == process_op.as_slice());
-    let ops: Vec<_> = assembled
-        .inputs
-        .iter()
-        .map(|i| i.previous_output())
-        .filter(|op| {
-            op.as_slice() != process_op.as_slice()
-                && batch
-                    .iter()
-                    .any(|item| item.out_point.as_slice() == op.as_slice())
-        })
-        .collect();
-    let fp = combo_fingerprint(
-        &ops,
-        spends_process.then_some(process_op),
-        execution_code_key,
-    );
-    worker.submit.rejected_combos.insert(fp);
 }
 
 /// Kept for refund helpers that still snapshot Intention cells.

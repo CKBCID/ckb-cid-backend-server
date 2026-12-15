@@ -4,7 +4,7 @@ RISC-V Process guest used by the real SSRI (`EmbeddedSsri` / ckb-vm) test in
 `cid-backend-core`. Built from [`ckb-common-intention-dispatcher`](https://github.com/ashuralyk/ckb-common-intention-dispatcher)
 at the same git pin as the workspace crates:
 
-`4ae2df1982318e1cba25166ca23061c898f3f3ac`
+`4af651b6a155819ac2f8c0883ed6ed3ca1161062`
 
 The ELF is **not** committed (reproducible from that pin). Expected SSRI
 surface includes engine `new_context` / `batch` / `handle` / `assemble`. `Process.batch` returns a plan with `max_intentions` / `handle_size`.
@@ -39,7 +39,7 @@ Or copy a binary you already built:
 ```bash
 git clone https://github.com/ashuralyk/ckb-common-intention-dispatcher
 cd ckb-common-intention-dispatcher
-git checkout 4ae2df1982318e1cba25166ca23061c898f3f3ac
+git checkout 4af651b6a155819ac2f8c0883ed6ed3ca1161062
 rustup target add riscv64imac-unknown-none-elf
 make prepare
 make CONTRACT=cid_process_example build CLANG=clang-18

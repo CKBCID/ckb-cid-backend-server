@@ -168,19 +168,21 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
     let mut items = Vec::new();
     let mut exhausted = false;
     const PAGE: u32 = 50;
-    loop {
-        if items.len() >= max as usize {
-            break;
+    while items.len() < max as usize {
+        // A cursor covers the entire page. Bound it so even an all-matching
+        // page fits, and advance independently of which inputs assemble spends.
+        let limit = PAGE.min(max - items.len() as u32);
+        let (page, next) = rpc.get_cells_page(&key_bytes, order_u64, limit, &cursor)?;
+        if page.len() > limit as usize {
+            return Err(RpcError::Unavailable(
+                "indexer exceeded requested page limit".into(),
+            ));
         }
-        let page_start = cursor.clone();
-        let (page, next): (Vec<IndexedLiveCell>, Vec<u8>) =
-            rpc.get_cells_page(&key_bytes, order_u64, PAGE, &cursor)?;
         if page.is_empty() {
             exhausted = true;
             cursor.clear();
             break;
         }
-        let mut stopped_mid_page = false;
         for indexed in page {
             if let Some(item) = decode_one(&indexed.cell) {
                 if intention_process_type_id(&item.protocol_lock(), cid_code_hash)
@@ -189,21 +191,11 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
                     == Some(process_type_hash)
                 {
                     items.push(item);
-                    if items.len() >= max as usize {
-                        // Keep page_start so the next round re-fetches this page;
-                        // already-fed Intentions stay filtered via in_flight.
-                        stopped_mid_page = true;
-                        break;
-                    }
                 }
             }
         }
-        if stopped_mid_page {
-            cursor = page_start;
-            break;
-        }
         // Empty next is normal end-of-scan; a repeated non-empty cursor would hang.
-        if !next.is_empty() && next.as_slice() == page_start.as_slice() {
+        if !next.is_empty() && next == cursor {
             return Err(RpcError::Unavailable(
                 "indexer cursor did not advance after a non-empty page".into(),
             ));
@@ -374,38 +366,40 @@ mod tests {
     }
 
     #[test]
-    fn scan_keeps_page_cursor_when_max_stops_mid_page() {
+    fn scan_advances_past_live_matches_at_the_budget_boundary() {
         let process = [0x11; 32];
-        let cid = [0xC1; 32];
-        // One indexer page with 3 matches; max=2 must not advance past the page.
-        let page_cells = vec![
-            cell(1, cid_args(process)),
-            cell(2, cid_args(process)),
-            cell(3, cid_args(process)),
-        ];
         let rpc = PageRpc {
-            pages: std::collections::HashMap::from([(
-                Vec::new(),
-                (page_cells, b"next-page".to_vec()),
-            )]),
+            pages: std::collections::HashMap::from([
+                (
+                    vec![],
+                    (
+                        vec![cell(1, cid_args(process)), cell(2, cid_args([0x22; 32]))],
+                        vec![2],
+                    ),
+                ),
+                (vec![2], (vec![cell(3, cid_args(process))], vec![3])),
+                (vec![3], (vec![cell(4, cid_args(process))], vec![])),
+            ]),
         };
-        let feed = scan_intentions_for_process(
-            &rpc,
-            &cid,
-            ScriptHashType::Type,
-            &process,
-            Order::Asc,
-            &[],
-            2,
-        )
-        .expect("scan");
-        assert_eq!(feed.items.len(), 2);
-        assert!(
-            feed.next_cursor.is_empty(),
-            "mid-page max must keep the page-start cursor, got {:?}",
-            feed.next_cursor
-        );
-        assert!(!feed.exhausted);
+        let scan = |after: &[u8]| {
+            scan_intentions_for_process(
+                &rpc,
+                &[0xC1; 32],
+                ScriptHashType::Type,
+                &process,
+                Order::Asc,
+                after,
+                2,
+            )
+            .unwrap()
+        };
+        let first = scan(&[]);
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.next_cursor, vec![3]);
+        assert!(!first.exhausted);
+        let second = scan(&first.next_cursor);
+        assert_eq!(second.items[0].out_point, op(4));
+        assert!(second.exhausted);
     }
 
     #[test]
