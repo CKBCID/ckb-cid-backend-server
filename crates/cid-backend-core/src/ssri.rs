@@ -28,6 +28,8 @@ pub const UNSUPPORTED_FUNDING_LOCK: i8 = 38;
 /// Practical decoded-byte budget for one `Process.handle` argv call
 /// (context + intention list). Not the old 64 KiB soft cap; sized for ckb-vm
 /// argv hex expansion (grill: limit = VM processing capability).
+/// Equal to cid-process-executor MAX_HOST_BUFFER (1 MiB host read/write cap).
+/// Split/skip is a preflight for that VM/host buffer limit.
 pub const SSRI_HANDLE_ARGV_BUDGET: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
