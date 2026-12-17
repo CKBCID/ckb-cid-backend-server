@@ -71,6 +71,7 @@ mod tests {
             args,
             lock_code_hash: [0xC1; 32],
             lock_hash_type: ScriptHashType::Type,
+            confirmation_block_number: 0,
         }
     }
 

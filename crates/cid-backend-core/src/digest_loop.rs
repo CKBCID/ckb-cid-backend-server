@@ -610,12 +610,9 @@ where
                 });
             });
 
-            // Deduplicate lock groups within the feed window (CID v0.1.4).
-            let mut locks = HashSet::new();
-            items.retain(|item| {
-                let (code, ht, args) = item.lock_group_key();
-                locks.insert((code, ht, args.to_vec()))
-            });
+            // Keep lock-identical Intentions with different OutPoints. Same lock
+            // may appear at most once as an input at settlement; discovery must
+            // not drop duplicates (orderbook grill 2026-12-17).
 
             // Empty feed still reaches assemble: the decided context is final
             // and Process may return a transaction or none.

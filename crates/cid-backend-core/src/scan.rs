@@ -23,6 +23,10 @@ pub struct ScannedIntention {
     pub lock_code_hash: [u8; 32],
     /// CID lock `hash_type` from the live cell.
     pub lock_hash_type: ScriptHashType,
+    /// Confirmation block height from the indexer (`get_cells` metadata).
+    /// Fed into `Process.handle` so first-order time (payload order_time == 0)
+    /// can be compared without a chain lookup inside the Process.
+    pub confirmation_block_number: u64,
 }
 
 impl ScannedIntention {
@@ -47,6 +51,8 @@ impl ScannedIntention {
         intention_belongs_to_process(&self.protocol_lock(), cid_code_hash, process_type_hash)
     }
 
+    /// Kept for settlement-time same-lock checks; discovery no longer dedupes.
+    #[allow(dead_code)]
     pub(crate) fn lock_group_key(&self) -> ([u8; 32], ScriptHashType, &[u8]) {
         (self.lock_code_hash, self.lock_hash_type, &self.lock_args)
     }
@@ -73,6 +79,10 @@ pub fn decode_cells(cells: Vec<LiveCell>) -> Vec<ScannedIntention> {
 }
 
 fn decode_one(cell: &LiveCell) -> Option<ScannedIntention> {
+    decode_one_with_height(cell, 0)
+}
+
+fn decode_one_with_height(cell: &LiveCell, confirmation_block_number: u64) -> Option<ScannedIntention> {
     let lock = cell.lock();
     let lock_args: Vec<u8> = lock.args().unpack();
     let args = CidArgs::decode(&lock_args).ok()?;
@@ -87,6 +97,7 @@ fn decode_one(cell: &LiveCell) -> Option<ScannedIntention> {
         args,
         lock_code_hash,
         lock_hash_type,
+        confirmation_block_number,
     })
 }
 
@@ -184,7 +195,7 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
             break;
         }
         for indexed in page {
-            if let Some(item) = decode_one(&indexed.cell) {
+            if let Some(item) = decode_one_with_height(&indexed.cell, indexed.block_number) {
                 if intention_process_type_id(&item.protocol_lock(), cid_code_hash)
                     .ok()
                     .as_ref()

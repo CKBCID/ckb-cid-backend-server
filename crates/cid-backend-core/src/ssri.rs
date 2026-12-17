@@ -159,6 +159,7 @@ pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
         out_point: draft.out_point.as_slice().to_vec(),
         output: draft.output.as_slice().to_vec(),
         data: draft.data,
+        confirmation_block_number: intent.confirmation_block_number,
     }
 }
 
@@ -400,6 +401,7 @@ mod tests {
             args,
             lock_code_hash: [0xC1; 32],
             lock_hash_type: ScriptHashType::Type,
+            confirmation_block_number: 0,
         };
 
         let mut below_minimum = intent.clone();
