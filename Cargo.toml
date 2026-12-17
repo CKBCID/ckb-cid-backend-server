@@ -12,7 +12,7 @@ log = "0.4"
 tracing = "0.1"
 # Local path deps on sibling checkout feat/process-timeout-from-state-cell
 # (commit 345c5cc). Switch to git `rev` once that dispatcher branch is on origin.
-cid-process-executor = { path = "../ckb-common-intention-dispatcher/crates/cid-process-executor" }
-cid-protocol = { path = "../ckb-common-intention-dispatcher/protocol" }
-cid-intention-filter = { path = "../ckb-common-intention-dispatcher/crates/cid-intention-filter" }
-cid-process-example-policy = { path = "../ckb-common-intention-dispatcher/crates/cid-process-example-policy" }
+cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "89027c144e2840d4e97e00aa863b4eee72bf284c" }
+cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "89027c144e2840d4e97e00aa863b4eee72bf284c" }
+cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "89027c144e2840d4e97e00aa863b4eee72bf284c" }
+cid-process-example-policy = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "89027c144e2840d4e97e00aa863b4eee72bf284c" }
