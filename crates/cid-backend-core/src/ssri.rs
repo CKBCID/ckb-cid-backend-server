@@ -2,7 +2,7 @@ use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
 use cid_intention_filter::{
-    decode_table, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
+    decode_table, encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
 };
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
@@ -25,11 +25,18 @@ pub const PROCESS_LOCK_ARGS_INVALID: i8 = 41;
 /// The pinned example Process rejected additional funding inputs.
 pub const UNSUPPORTED_FUNDING_LOCK: i8 = 38;
 
+/// Practical decoded-byte budget for one `Process.handle` argv call
+/// (context + intention list). Not the old 64 KiB soft cap; sized for ckb-vm
+/// argv hex expansion (grill: limit = VM processing capability).
+pub const SSRI_HANDLE_ARGV_BUDGET: usize = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsriError {
     MethodNotFound,
     Incompatible(i8),
     Unusable(String),
+    /// Context alone exceeds [`SSRI_HANDLE_ARGV_BUDGET`]; end round, no settle.
+    ContextTooLarge,
 }
 
 impl fmt::Display for SsriError {
@@ -38,6 +45,7 @@ impl fmt::Display for SsriError {
             SsriError::MethodNotFound => write!(f, "ssri method not found"),
             SsriError::Incompatible(c) => write!(f, "ssri incompatible exit {c}"),
             SsriError::Unusable(m) => write!(f, "ssri unusable: {m}"),
+            SsriError::ContextTooLarge => write!(f, "ssri context exceeds argv budget"),
         }
     }
 }
@@ -163,7 +171,11 @@ pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
     }
 }
 
-/// Feed intentions through `Process.handle` in chunks of `handle_size`.
+/// Feed intentions through `Process.handle` in chunks of `handle_size`,
+/// further splitting when the encoded argv payload would exceed
+/// [`SSRI_HANDLE_ARGV_BUDGET`]. A single Intention that still cannot fit with
+/// the current context is skipped. If `context` alone exceeds the budget,
+/// returns [`SsriError::ContextTooLarge`].
 pub(crate) fn handle_intentions(
     ssri: &impl SsriHost,
     binary: &[u8],
@@ -174,13 +186,37 @@ pub(crate) fn handle_intentions(
     if handle_size == 0 {
         return Err(SsriError::Unusable("handle_size is 0".into()));
     }
+    if context.len() > SSRI_HANDLE_ARGV_BUDGET {
+        return Err(SsriError::ContextTooLarge);
+    }
     let size = handle_size as usize;
-    for chunk in intentions.chunks(size) {
-        let request = HandleRequest {
-            context,
-            intentions: chunk.iter().map(intention_wire_cell).collect(),
-        };
-        context = ssri.handle(binary, &request)?;
+    let mut i = 0;
+    while i < intentions.len() {
+        let hard_end = (i + size).min(intentions.len());
+        let mut end = hard_end;
+        loop {
+            let wire: Vec<_> = intentions[i..end]
+                .iter()
+                .map(intention_wire_cell)
+                .collect();
+            let intentions_bytes = encode_intention_list(&wire)
+                .map_err(|e| SsriError::Unusable(format!("encode intentions: {e:?}")))?;
+            if context.len().saturating_add(intentions_bytes.len()) <= SSRI_HANDLE_ARGV_BUDGET {
+                let request = HandleRequest {
+                    context,
+                    intentions: wire,
+                };
+                context = ssri.handle(binary, &request)?;
+                i = end;
+                break;
+            }
+            if end <= i + 1 {
+                // Single Intention still too large with this context — skip it.
+                i += 1;
+                break;
+            }
+            end -= 1;
+        }
     }
     Ok(context)
 }
@@ -229,16 +265,12 @@ pub fn draft_cell_deps_for_batch(
 }
 
 pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
+    // handle_size is a per-call maximum, not a fixed count, and may exceed
+    // max_intentions (grill: e.g. max 5, handle_size 10).
     if plan.max_intentions == 0 || plan.handle_size == 0 {
         return Err(SsriError::Unusable(format!(
             "invalid batch plan max={} handle_size={}",
             plan.max_intentions, plan.handle_size
-        )));
-    }
-    if plan.handle_size > plan.max_intentions {
-        return Err(SsriError::Unusable(format!(
-            "handle_size {} > max_intentions {}",
-            plan.handle_size, plan.max_intentions
         )));
     }
     let _ = plan.order;

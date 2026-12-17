@@ -188,6 +188,18 @@ where
         params.plan.handle_size,
     ) {
         Ok(ctx) => ctx,
+        Err(SsriError::ContextTooLarge) => {
+            // Grill 11:20: context alone over limit → end round, no settle;
+            // cursor already advanced by the digest loop.
+            tracing::warn!(
+                target: LOG_TARGET,
+                event = "ssri.context_too_large",
+                process_type_hash = %hex_pref(&hash),
+            );
+            report.last_error = Some("Process context exceeds argv budget".into());
+            report.skipped += batch.len();
+            return (BatchOutcome::SkippedNone, report);
+        }
         Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
             mark_process_unhealthy(hash, process, state, &mut report);
             report.skipped += batch.len();

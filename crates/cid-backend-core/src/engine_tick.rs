@@ -93,14 +93,12 @@ mod tests {
             }),
             Err(SsriError::Unusable(_))
         ));
-        assert!(matches!(
-            validate_batch_plan(&BatchPlan {
-                max_intentions: 2,
-                order: Order::Asc,
-                handle_size: 3,
-            }),
-            Err(SsriError::Unusable(_))
-        ));
+        validate_batch_plan(&BatchPlan {
+            max_intentions: 2,
+            order: Order::Asc,
+            handle_size: 3,
+        })
+        .expect("handle_size may exceed max_intentions");
         validate_batch_plan(&BatchPlan {
             max_intentions: 50,
             order: Order::Desc,
