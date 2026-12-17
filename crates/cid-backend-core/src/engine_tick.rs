@@ -120,9 +120,79 @@ mod tests {
             chunks: Mutex::new(Vec::new()),
         };
         let items: Vec<_> = (1..=5).map(scanned).collect();
-        let ctx = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
         assert_eq!(*ssri.handles.lock().unwrap(), 3);
         assert_eq!(*ssri.chunks.lock().unwrap(), vec![2, 2, 1]);
-        assert_eq!(ctx, vec![0x01, 2, 2, 1]);
+        assert!(feed.any_handled);
+        assert_eq!(feed.context, vec![0x01, 2, 2, 1]);
+    }
+
+    /// Grill 9.7 / 9.8 / 9.12: a failed handle skips exactly the Intentions it
+    /// was given, keeps the context byte-identical, and the round continues.
+    struct FailingSsri {
+        fail_call: usize,
+        calls: Mutex<usize>,
+    }
+
+    impl SsriHost for FailingSsri {
+        fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+            Ok(vec![0x01])
+        }
+
+        fn get_batch_plan(&self, _: &[u8]) -> Result<BatchPlan, SsriError> {
+            Ok(BatchPlan {
+                max_intentions: 5,
+                order: Order::Asc,
+                handle_size: 2,
+            })
+        }
+
+        fn handle(&self, _: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == self.fail_call {
+                return Err(SsriError::Incompatible(21));
+            }
+            let mut ctx = request.context.clone();
+            ctx.extend_from_slice(&[request.intentions.len() as u8]);
+            Ok(ctx)
+        }
+
+        fn assemble(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: MockHost,
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            Err(SsriError::Unusable("assemble not exercised".into()))
+        }
+    }
+
+    #[test]
+    fn failed_handle_skips_only_its_own_intentions() {
+        let ssri = FailingSsri {
+            fail_call: 2,
+            calls: Mutex::new(0),
+        };
+        let items: Vec<_> = (1..=5).map(scanned).collect();
+        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        // Three calls still ran; the second chunk was skipped, not the round.
+        assert_eq!(*ssri.calls.lock().unwrap(), 3);
+        assert!(feed.any_handled);
+        // Context never changed by the failed call: only chunks 1 and 3 landed.
+        assert_eq!(feed.context, vec![0x01, 2, 1]);
+    }
+
+    #[test]
+    fn all_handles_skipped_reports_no_handled_call() {
+        let ssri = FailingSsri {
+            fail_call: 1,
+            calls: Mutex::new(0),
+        };
+        // handle_size covers the whole window, so the single call fails.
+        let items: Vec<_> = (1..=2).map(scanned).collect();
+        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        assert!(!feed.any_handled);
+        assert_eq!(feed.context, vec![0x01], "context must stay untouched");
     }
 }

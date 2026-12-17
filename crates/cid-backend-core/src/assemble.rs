@@ -149,7 +149,29 @@ pub fn validate_assembled_tx(
     // Intention inputs that appear must have been fed this round; unspent fed
     // Intentions are allowed (Process may select a subset). Extra non-intention
     // funding and unfed Intention smuggling are checked by prepare_execution.
-    let _ = (inputs, fed);
+    //
+    // Grill 8.15: discovery keeps lock-identical Intentions, so two of them can
+    // reach handle. CID allows at most one input per complete lock script — two
+    // merge into a single lock group and the digest rule (1 in / 0 out) can
+    // never pass — so a guest that spends both is rejected here, before dry-run.
+    let mut spent_fed: Vec<&ScannedIntention> = Vec::new();
+    for op in &inputs {
+        let Some(item) = fed
+            .iter()
+            .find(|item| item.out_point.as_slice() == op.as_slice())
+        else {
+            continue;
+        };
+        if spent_fed
+            .iter()
+            .any(|seen| seen.lock_group_key() == item.lock_group_key())
+        {
+            return Err(AssembleError::InvalidAssembled(format!(
+                "two spent Intentions share one CID lock group (out_point {op:?})"
+            )));
+        }
+        spent_fed.push(item);
+    }
 
     Ok(())
 }

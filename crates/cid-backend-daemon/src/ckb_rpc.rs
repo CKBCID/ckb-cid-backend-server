@@ -2942,7 +2942,7 @@ mod tests {
             .args(cid_args.pack())
             .build();
         let intention =
-            intention_draft_cell(out_point(0x10), cid_lock, 600_0000_0000, None, vec![]);
+            intention_draft_cell(out_point(0x10), cid_lock, 600_0000_0000, None, vec![], 0);
         let state = process_draft_cell(
             out_point(0x11),
             Script::new_builder()
@@ -3003,6 +3003,7 @@ mod tests {
                     out_point: intention.out_point.as_slice().to_vec(),
                     output: intention.output.as_slice().to_vec(),
                     data: intention.data.clone(),
+                    confirmation_block_number: 0,
                 }],
             })
             .expect("handle");

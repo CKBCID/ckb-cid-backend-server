@@ -180,16 +180,16 @@ where
         }
     };
 
-    let context = match handle_intentions(
+    let feed = match handle_intentions(
         ssri,
         &process.binary,
         params.initial_context.clone(),
         batch,
         params.plan.handle_size,
     ) {
-        Ok(ctx) => ctx,
+        Ok(feed) => feed,
         Err(SsriError::ContextTooLarge) => {
-            // Grill 11:20: context alone over limit → end round, no settle;
+            // Grill 9.26: context alone over limit → end round, no settle;
             // cursor already advanced by the digest loop.
             tracing::warn!(
                 target: LOG_TARGET,
@@ -200,12 +200,9 @@ where
             report.skipped += batch.len();
             return (BatchOutcome::SkippedNone, report);
         }
-        Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
-            mark_process_unhealthy(hash, process, state, &mut report);
-            report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
-        }
         Err(error) => {
+            // Only preflight failures reach here; a failed handle call is
+            // skipped per chunk inside handle_intentions (grill 9.7 / 9.8).
             tracing::warn!(target: LOG_TARGET, event = "ssri.handle_failed",
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.handle: {error}"));
@@ -213,6 +210,15 @@ where
             return (BatchOutcome::Continue, report);
         }
     };
+
+    // Grill 8.10: every handle call was skipped → end the round, no assemble.
+    if !feed.any_handled {
+        tracing::info!(target: LOG_TARGET, event = "ssri.handle_all_skipped",
+            process_type_hash = %hex_pref(&hash), fed = batch.len());
+        report.skipped += batch.len();
+        return (BatchOutcome::SkippedNone, report);
+    }
+    let context = feed.context;
 
     if lease.cancelled() {
         mark_cancelled(&mut report, batch.len());

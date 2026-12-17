@@ -160,6 +160,7 @@ pub(crate) fn intention_draft_cell(intent: &ScannedIntention) -> DraftCell {
         intent.capacity,
         intent.type_script.clone(),
         intent.data.clone(),
+        intent.confirmation_block_number,
     )
 }
 
@@ -173,18 +174,33 @@ pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
     }
 }
 
+/// Result of one round's `Process.handle` feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandleFeed {
+    /// Context for `Process.assemble`: the last successful handle result, or
+    /// the untouched initial context when no call succeeded.
+    pub context: Vec<u8>,
+    /// True when at least one `Process.handle` call succeeded.
+    pub any_handled: bool,
+}
+
 /// Feed intentions through `Process.handle` in chunks of `handle_size`,
 /// further splitting when the encoded argv payload would exceed
 /// [`SSRI_HANDLE_ARGV_BUDGET`]. A single Intention that still cannot fit with
 /// the current context is skipped. If `context` alone exceeds the budget,
 /// returns [`SsriError::ContextTooLarge`].
+///
+/// Grill 9.7 / 9.8: a failed handle skips exactly the Intentions passed to that
+/// call and the round continues with the remaining chunks. Grill 9.12: the
+/// context stays byte-identical across a failed call. Grill 9.4 / 9.6: an
+/// Intention that still cannot fit alone is skipped and the rest continue.
 pub(crate) fn handle_intentions(
     ssri: &impl SsriHost,
     binary: &[u8],
     mut context: Vec<u8>,
     intentions: &[ScannedIntention],
     handle_size: u32,
-) -> Result<Vec<u8>, SsriError> {
+) -> Result<HandleFeed, SsriError> {
     if handle_size == 0 {
         return Err(SsriError::Unusable("handle_size is 0".into()));
     }
@@ -192,6 +208,7 @@ pub(crate) fn handle_intentions(
         return Err(SsriError::ContextTooLarge);
     }
     let size = handle_size as usize;
+    let mut any_handled = false;
     let mut i = 0;
     while i < intentions.len() {
         let hard_end = (i + size).min(intentions.len());
@@ -205,10 +222,23 @@ pub(crate) fn handle_intentions(
                 .map_err(|e| SsriError::Unusable(format!("encode intentions: {e:?}")))?;
             if context.len().saturating_add(intentions_bytes.len()) <= SSRI_HANDLE_ARGV_BUDGET {
                 let request = HandleRequest {
-                    context,
+                    context: context.clone(),
                     intentions: wire,
                 };
-                context = ssri.handle(binary, &request)?;
+                match ssri.handle(binary, &request) {
+                    Ok(next) => {
+                        context = next;
+                        any_handled = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "cid_backend",
+                            event = "ssri.handle_skipped",
+                            fed = end - i,
+                            %error,
+                        );
+                    }
+                }
                 i = end;
                 break;
             }
@@ -220,7 +250,10 @@ pub(crate) fn handle_intentions(
             end -= 1;
         }
     }
-    Ok(context)
+    Ok(HandleFeed {
+        context,
+        any_handled,
+    })
 }
 
 /// Draft cells for assemble host seeding: fed intentions then Process state.
@@ -234,6 +267,8 @@ pub fn draft_cells_for_feed(
         out_point: live.out_point.clone(),
         output: live.output.clone(),
         data: live.data.clone(),
+        // Process state is not an Intention: no first-order time to carry.
+        confirmation_block_number: 0,
     });
     cells
 }
@@ -447,7 +482,8 @@ mod tests {
             &[intent.clone(), below_minimum],
             plan.handle_size,
         )
-        .expect("handle rejects below-minimum without aborting the chunk");
+        .expect("handle rejects below-minimum without aborting the chunk")
+        .context;
         // Accepted intention remains in context; below-minimum is dropped by guest.
         let after_ok = handle_intentions(
             &EmbeddedSsri,
@@ -456,7 +492,8 @@ mod tests {
             std::slice::from_ref(&intent),
             plan.handle_size,
         )
-        .expect("Process.handle accepts valid Intention");
+        .expect("Process.handle accepts valid Intention")
+        .context;
         assert!(
             after_ok.len() >= after_reject.len(),
             "accepted-only context should be at least as large as mixed feed"
@@ -513,7 +550,8 @@ mod tests {
             std::slice::from_ref(&process_beneficiary),
             plan.handle_size,
         )
-        .expect("handle may accept then assemble rejects");
+        .expect("handle may accept then assemble rejects")
+        .context;
         let draft_cell = intention_draft_cell(&process_beneficiary);
         host.insert_cell(draft_cell.out_point, draft_cell.output, draft_cell.data);
         assert!(matches!(

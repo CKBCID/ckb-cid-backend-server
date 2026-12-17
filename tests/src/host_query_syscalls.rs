@@ -76,6 +76,7 @@ mod tests {
             out_point: cell.out_point.clone(),
             output: cell.output.clone(),
             data: cell.data.clone(),
+            confirmation_block_number: 0,
         };
         rpc.set_tip(0);
         let host = seed_host_for_batch(rpc.as_ref(), &[draft], 0).unwrap();
@@ -103,6 +104,7 @@ mod tests {
             out_point: cell.out_point.clone(),
             output: cell.output.clone(),
             data: cell.data.clone(),
+            confirmation_block_number: 0,
         };
         rpc.set_tip(0);
         let host = seed_host_for_batch(rpc.as_ref(), &[draft], 0).unwrap();
@@ -132,6 +134,7 @@ mod tests {
             out_point: cell.out_point.clone(),
             output: cell.output.clone(),
             data: cell.data.clone(),
+            confirmation_block_number: 0,
         };
         rpc.set_tip(0);
         let host = seed_host_for_batch(rpc.as_ref(), &[draft], 0).unwrap();
@@ -166,6 +169,7 @@ mod tests {
             out_point: cell.out_point.clone(),
             output: cell.output.clone(),
             data: cell.data.clone(),
+            confirmation_block_number: 0,
         };
         let host = seed_host_for_batch(rpc.as_ref(), &[draft], 9).unwrap();
         assert_eq!(
@@ -197,6 +201,7 @@ mod tests {
             out_point: cell.out_point,
             output: cell.output,
             data: cell.data,
+            confirmation_block_number: 0,
         };
         let host = seed_host_for_batch(rpc.as_ref(), &[draft], 4).unwrap();
         assert_eq!(HostQuery::get_block_hash(&host, 4), Some([0x44; 32]));
@@ -394,11 +399,13 @@ mod tests {
                 out_point: intent.out_point.clone(),
                 output: intent.output.clone(),
                 data: intent.data.clone(),
+                confirmation_block_number: 0,
             },
             DraftCell {
                 out_point: state.out_point.clone(),
                 output: state.output.clone(),
                 data: state.data.clone(),
+                confirmation_block_number: 0,
             },
         ];
         let host = seed_host_for_batch(rpc.as_ref(), &cells, 0).expect("seed from FakeRpc");
@@ -417,6 +424,7 @@ mod tests {
                 out_point: intent.out_point.as_slice().to_vec(),
                 output: intent.output.as_slice().to_vec(),
                 data: intent.data.clone(),
+                confirmation_block_number: 0,
             }],
         };
         let context = executor.handle(&request).expect("Process.handle");
