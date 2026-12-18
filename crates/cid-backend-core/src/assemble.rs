@@ -2,13 +2,14 @@ use crate::fee::{
     allocate_refund_fee_cuts, cell_occupied_capacity, process_min_capacity, refund_fee_budget,
     required_fee, tx_size_in_block, with_capacity, FeeGuard, RefundFeeMode,
 };
+use crate::host_query::HostQueryRpc;
 use crate::process::ResolvedProcess;
-use crate::rpc::script_hash32;
+use crate::rpc::{script_hash32, RpcError};
 use crate::scan::ScannedIntention;
 use cid_process_example_policy::fee_from_tx_molecule_len;
 use cid_process_executor::AssembledTx;
 use ckb_types::core::TransactionView;
-use ckb_types::packed::{CellDep, CellInput, CellOutput, Script, Transaction};
+use ckb_types::packed::{Byte32, CellDep, CellInput, CellOutput, Script, Transaction};
 use ckb_types::prelude::*;
 use std::fmt;
 
@@ -174,6 +175,83 @@ pub fn validate_assembled_tx(
     }
 
     Ok(())
+}
+
+/// Why a spent Intention's creating-block header dep could not be attached.
+#[derive(Debug)]
+pub enum HeaderDepError {
+    /// The block-hash lookup failed (transient RPC problem).
+    Lookup(RpcError),
+    /// The node does not know a block at that height.
+    Missing { number: u64 },
+    /// The assembled transaction could not be rebuilt.
+    Invalid(String),
+}
+
+impl fmt::Display for HeaderDepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeaderDepError::Lookup(e) => write!(f, "header dep block hash lookup: {e}"),
+            HeaderDepError::Missing { number } => {
+                write!(f, "no block hash for confirmation height {number}")
+            }
+            HeaderDepError::Invalid(m) => write!(f, "rebuild with header deps: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for HeaderDepError {}
+
+/// Attach the creating-block header dep of every spent fed Intention input.
+///
+/// `Process.assemble` cannot know the block hashes of the cells it spends, but
+/// an on-chain lock may need them: the orderbook lock reads a first order's
+/// confirmation height with `load_header(index, Source::Input)`, which only
+/// resolves when that input's creating-block hash is in `header_deps`. Without
+/// this, every settlement that spends a fresh order fails verification with
+/// `ReadFailed`.
+///
+/// Duplicates are dropped and order is preserved. Call this **before**
+/// `adjust_fee_after_merged_cell_deps` so the fee covers the grown transaction.
+pub fn with_confirmation_header_deps(
+    assembled: &AssembledTx,
+    fed: &[ScannedIntention],
+    rpc: &impl HostQueryRpc,
+) -> Result<AssembledTx, HeaderDepError> {
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes())
+        .map_err(|e| HeaderDepError::Invalid(format!("{e:?}")))?;
+    let raw = tx.raw();
+    let mut header_deps: Vec<Byte32> = raw.header_deps().into_iter().collect();
+    let original_len = header_deps.len();
+
+    for input in &assembled.inputs {
+        let op = input.previous_output();
+        let Some(item) = fed
+            .iter()
+            .find(|item| item.out_point.as_slice() == op.as_slice())
+        else {
+            continue;
+        };
+        let number = item.confirmation_block_number;
+        let hash = rpc
+            .get_block_hash(number)
+            .map_err(HeaderDepError::Lookup)?
+            .ok_or(HeaderDepError::Missing { number })?;
+        if header_deps.iter().any(|d| d.as_slice() == hash.as_slice()) {
+            continue;
+        }
+        header_deps.push(
+            Byte32::from_slice(hash.as_slice())
+                .map_err(|e| HeaderDepError::Invalid(format!("{e:?}")))?,
+        );
+    }
+
+    if header_deps.len() == original_len {
+        return Ok(assembled.clone());
+    }
+    let raw = raw.as_builder().header_deps(header_deps.pack()).build();
+    let tx = tx.as_builder().raw(raw).build();
+    AssembledTx::from_bytes(tx.as_slice()).map_err(|e| HeaderDepError::Invalid(format!("{e:?}")))
 }
 
 /// Cover only the remaining final-size fee from a spent Process state.
@@ -780,5 +858,146 @@ mod tests {
         let adjusted =
             adjust_fee_after_merged_cell_deps(&tx, &proc, intent.capacity.into()).unwrap();
         assert_eq!(tx.as_molecule_bytes(), adjusted.as_molecule_bytes());
+    }
+
+    // ---- confirmation header deps ----
+
+    struct BlockHashRpc {
+        known: std::collections::HashMap<u64, [u8; 32]>,
+        fail: bool,
+    }
+
+    impl crate::host_query::HostQueryRpc for BlockHashRpc {
+        fn get_live_cell(
+            &self,
+            _: &ckb_types::packed::OutPoint,
+        ) -> Result<Option<crate::rpc::LiveCell>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+
+        fn get_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, crate::rpc::RpcError> {
+            if self.fail {
+                return Err(crate::rpc::RpcError::Unavailable("injected".into()));
+            }
+            Ok(self.known.get(&number).copied())
+        }
+
+        fn get_header_by_number(&self, _: u64) -> Result<Option<Vec<u8>>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+
+        fn get_header(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, crate::rpc::RpcError> {
+            Ok(None)
+        }
+
+        fn get_cells_page(
+            &self,
+            _: &[u8],
+            _: u64,
+            _: u32,
+            _: &[u8],
+        ) -> Result<(Vec<crate::host_query::IndexedLiveCell>, Vec<u8>), crate::rpc::RpcError>
+        {
+            Ok((Vec::new(), Vec::new()))
+        }
+    }
+
+    fn header_deps_of(assembled: &AssembledTx) -> Vec<[u8; 32]> {
+        let tx = Transaction::from_slice(assembled.as_molecule_bytes()).expect("tx");
+        tx.raw()
+            .header_deps()
+            .into_iter()
+            .map(|d| d.unpack())
+            .collect()
+    }
+
+    #[test]
+    fn confirmation_header_deps_cover_spent_intentions_only() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let mut a = intention(1, proc.type_hash, 100_000_000_000);
+        a.confirmation_block_number = 1_000;
+        let mut b = intention(2, proc.type_hash, 100_000_000_000);
+        b.confirmation_block_number = 1_001;
+        let mut unspent = intention(3, proc.type_hash, 100_000_000_000);
+        unspent.confirmation_block_number = 1_002;
+
+        let assembled = valid_assembled(&[a.clone(), b.clone()], &proc);
+        let rpc = BlockHashRpc {
+            known: std::collections::HashMap::from([
+                (1_000, [0xA0; 32]),
+                (1_001, [0xA1; 32]),
+                (1_002, [0xA2; 32]),
+            ]),
+            fail: false,
+        };
+        let out =
+            with_confirmation_header_deps(&assembled, &[a, b, unspent], &rpc).expect("header deps");
+        assert_eq!(header_deps_of(&out), vec![[0xA0; 32], [0xA1; 32]]);
+    }
+
+    #[test]
+    fn confirmation_header_deps_are_deduplicated() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let mut a = intention(1, proc.type_hash, 100_000_000_000);
+        a.confirmation_block_number = 1_000;
+        let mut b = intention(2, proc.type_hash, 100_000_000_000);
+        b.confirmation_block_number = 1_000;
+
+        let assembled = valid_assembled(&[a.clone(), b.clone()], &proc);
+        let rpc = BlockHashRpc {
+            known: std::collections::HashMap::from([(1_000, [0xA0; 32])]),
+            fail: false,
+        };
+        let out = with_confirmation_header_deps(&assembled, &[a, b], &rpc).expect("header deps");
+        assert_eq!(header_deps_of(&out), vec![[0xA0; 32]]);
+    }
+
+    #[test]
+    fn missing_block_hash_fails_closed() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let mut a = intention(1, proc.type_hash, 100_000_000_000);
+        a.confirmation_block_number = 1_000;
+        let assembled = valid_assembled(std::slice::from_ref(&a), &proc);
+        let rpc = BlockHashRpc {
+            known: std::collections::HashMap::new(),
+            fail: false,
+        };
+        match with_confirmation_header_deps(&assembled, &[a], &rpc).unwrap_err() {
+            HeaderDepError::Missing { number } => assert_eq!(number, 1_000),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_dep_lookup_failure_is_transient() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let mut a = intention(1, proc.type_hash, 100_000_000_000);
+        a.confirmation_block_number = 1_000;
+        let assembled = valid_assembled(std::slice::from_ref(&a), &proc);
+        let rpc = BlockHashRpc {
+            known: std::collections::HashMap::new(),
+            fail: true,
+        };
+        match with_confirmation_header_deps(&assembled, &[a], &rpc).unwrap_err() {
+            HeaderDepError::Lookup(_) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_deps_untouched_when_no_intention_is_spent() {
+        let proc = process([0xAB; 32], 200_000_000_000);
+        let fed = intention(1, proc.type_hash, 100_000_000_000);
+        let assembled = pack_assembled(
+            vec![cell_input(&proc.live_cell.out_point)],
+            vec![proc.live_cell.output.clone()],
+            vec![proc.live_cell.data.clone()],
+        );
+        let rpc = BlockHashRpc {
+            known: std::collections::HashMap::new(),
+            fail: false,
+        };
+        let out = with_confirmation_header_deps(&assembled, &[fed], &rpc).expect("unchanged");
+        assert_eq!(out.as_molecule_bytes(), assembled.as_molecule_bytes());
     }
 }

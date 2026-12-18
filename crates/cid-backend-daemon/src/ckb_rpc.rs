@@ -2163,11 +2163,11 @@ mod tests {
     }
 
     // Hash helper for mock send_transaction receipts. Engine assemble may carry
-    // merged cell_deps from LoopConfig; include them when present.
+    // merged cell_deps from LoopConfig and the host attaches each spent
+    // Intention's creating-block header dep; include both when present.
     fn stub_transaction_hash(params: &Value) -> Value {
         let tx = &params[0];
         assert_eq!(tx["version"], "0x0");
-        assert_eq!(tx["header_deps"], json!([]));
         let inputs = tx["inputs"].as_array().unwrap().iter().map(|input| {
             CellInput::new_builder()
                 .previous_output(json_to_out_point(&input["previous_output"]).unwrap())
@@ -2199,11 +2199,22 @@ mod tests {
                 )
             })
             .collect();
+        let header_deps: Vec<Byte32> = tx["header_deps"]
+            .as_array()
+            .unwrap_or(&empty_deps)
+            .iter()
+            .map(|h| {
+                let bytes =
+                    decode_hex(h.as_str().expect("header dep hash")).expect("header dep hex");
+                Byte32::from_slice(&bytes).expect("32-byte header dep")
+            })
+            .collect();
         let tx = ckb_types::core::TransactionBuilder::default()
             .inputs(inputs)
             .outputs(outputs)
             .outputs_data(outputs_data)
             .cell_deps(cell_deps)
+            .header_deps(header_deps)
             .build();
         json!(hex_bytes(tx.hash().as_slice()))
     }

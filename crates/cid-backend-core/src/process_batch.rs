@@ -2,7 +2,7 @@
 
 use crate::assemble::{
     adjust_fee_after_merged_cell_deps, execution_from_assembled, validate_assembled_tx,
-    AssembleError, ExecutionSkeleton,
+    with_confirmation_header_deps, AssembleError, ExecutionSkeleton, HeaderDepError,
 };
 use crate::fee::CidLockIdentity;
 use crate::host_query::HostQueryRpc;
@@ -442,7 +442,34 @@ fn prepare_execution(
     max_size: usize,
     cid_locks: &[CidLockIdentity],
 ) -> Result<ExecutionSkeleton, PreparationError> {
-    validate_assembled_tx(assembled, fed, process, max_size).map_err(|error| {
+    // The guest cannot know the block hashes of the cells it spends, so the
+    // host attaches them here — before the fee is recomputed, because every
+    // header dep lengthens the transaction.
+    let assembled = match with_confirmation_header_deps(assembled, fed, rpc) {
+        Ok(tx) => tx,
+        Err(HeaderDepError::Lookup(error)) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_lookup_failed",
+                %error);
+            return Err(PreparationError::InputLookup(error));
+        }
+        // A live Intention's creating block always exists, so a missing hash
+        // means node/indexer disagreement. Retry next tick: `Rejected` writes a
+        // permanent fingerprint into `rejected_combos`.
+        Err(HeaderDepError::Missing { number }) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_missing",
+                confirmation_block_number = number);
+            return Err(PreparationError::InputLookup(RpcError::Unavailable(
+                format!("no block hash for Intention confirmation height {number}"),
+            )));
+        }
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_failed", %error);
+            return Err(PreparationError::Rejected(AssembleError::InvalidAssembled(
+                error.to_string(),
+            )));
+        }
+    };
+    validate_assembled_tx(&assembled, fed, process, max_size).map_err(|error| {
         let reason = match error {
             AssembleError::SizeLimit { .. } => "size_limit",
             _ => "guest_tx",
@@ -498,7 +525,7 @@ fn prepare_execution(
         }
         input_capacity += u128::from(cell.capacity());
     }
-    adjust_fee_after_merged_cell_deps(assembled, process, input_capacity)
+    adjust_fee_after_merged_cell_deps(&assembled, process, input_capacity)
         .and_then(|adjusted| execution_from_assembled(&adjusted))
         .map_err(|error| {
             tracing::warn!(target: LOG_TARGET, event = "assemble.fee_adjust_failed", %error);
