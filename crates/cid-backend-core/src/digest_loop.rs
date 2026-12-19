@@ -610,15 +610,21 @@ where
                 });
             });
 
-            // Deduplicate lock groups within the feed window (CID v0.1.4).
-            let mut locks = HashSet::new();
-            items.retain(|item| {
-                let (code, ht, args) = item.lock_group_key();
-                locks.insert((code, ht, args.to_vec()))
-            });
+            // Keep lock-identical Intentions with different OutPoints. Same lock
+            // may appear at most once as an input at settlement; discovery must
+            // not drop duplicates (orderbook grill 2026-12-17).
 
-            // Empty feed still reaches assemble: the decided context is final
-            // and Process may return a transaction or none.
+            // Grill 8.8: nothing live to feed → end the round, no assemble.
+            // The cursor already advanced (8.11).
+            if items.is_empty() {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    event = "tick.skip",
+                    reason = "empty_window",
+                    process_type_hash = %hex_pref(&hash),
+                );
+                continue;
+            }
             report.isolate_windows += 1;
             self.dispatch_process_batch(hash, &process, items, plan, context, &mut report);
         }

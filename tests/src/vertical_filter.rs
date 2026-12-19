@@ -247,36 +247,34 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_cid_lock_groups_never_reach_dry_run() {
-        // Engine scans up to max=2 then dedups lock groups in-window (no refill).
-        // Window [ops0, ops1-dup] → only ops0 is fed; ops2 waits for the next cursor.
-        let (rpc, state, ops) = chain(3);
+    fn duplicate_cid_lock_groups_are_fed_but_rejected_at_settlement() {
+        // Grill 8.15: discovery keeps lock-identical Intentions, so both reach
+        // Process.handle. A guest that spends both merges them into one CID lock
+        // group, which validate_assembled_tx rejects before dry-run.
+        let (rpc, _state, ops) = chain(3);
         let duplicate_lock = rpc.get_live_cell(&ops[0]).unwrap().unwrap().lock();
         let mut duplicate = rpc.get_live_cell(&ops[1]).unwrap().unwrap();
         duplicate.output = duplicate.output.as_builder().lock(duplicate_lock).build();
         rpc.insert_cell(duplicate);
         let ssri = ScriptedSsri::mimic((2, 2));
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
-        assert_eq!(loop_.tick().submitted, 1);
-        assert_eq!(
-            input_sets(loop_.rpc()),
-            [vec![ops[0].clone(), state.out_point.clone()]]
-        );
-        assert_eq!(loop_.rpc().dry_run_attempts(), 1);
+        assert_eq!(loop_.tick().submitted, 0);
+        assert_eq!(loop_.rpc().dry_run_attempts(), 0);
+        assert!(loop_.rpc().has_cell(&ops[0]));
         assert!(loop_.rpc().has_cell(&ops[1]));
         assert!(loop_.rpc().has_cell(&ops[2]));
     }
 
     #[test]
-    fn isolation_skips_duplicate_cid_lock_groups() {
-        // Lock-group dedup drops the duplicate before handle/assemble; it never
-        // reaches dry-run. Cursor leaves the remaining unique cells for later ticks.
+    fn settlement_may_spend_only_one_of_a_duplicate_cid_lock_group() {
+        // Grill 8.15: both same-lock Intentions are fed; the guest picks one at
+        // settlement, which is allowed. The other stays live for a later round.
         let (rpc, state, ops) = chain(3);
         let duplicate_lock = rpc.get_live_cell(&ops[0]).unwrap().unwrap().lock();
         let mut duplicate = rpc.get_live_cell(&ops[1]).unwrap().unwrap();
         duplicate.output = duplicate.output.as_builder().lock(duplicate_lock).build();
         rpc.insert_cell(duplicate);
-        let ssri = ScriptedSsri::mimic((3, 3));
+        let ssri = ScriptedSsri::mimic((3, 3)).with_skipped_intention(ops[1].clone());
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
 
         assert_eq!(loop_.tick().submitted, 1);
@@ -286,7 +284,7 @@ mod tests {
         assert!(inputs[0].contains(&state.out_point));
         assert!(
             !inputs[0].contains(&ops[1]),
-            "duplicate lock group must not be spent"
+            "second Intention of the same lock group must stay unspent"
         );
         assert!(loop_.rpc().has_cell(&ops[1]));
         assert_eq!(loop_.rpc().dry_run_attempts(), 1);

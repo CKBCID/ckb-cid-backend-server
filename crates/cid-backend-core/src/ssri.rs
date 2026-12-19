@@ -2,7 +2,7 @@ use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
 use cid_intention_filter::{
-    decode_table, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
+    decode_table, encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
 };
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
@@ -25,11 +25,20 @@ pub const PROCESS_LOCK_ARGS_INVALID: i8 = 41;
 /// The pinned example Process rejected additional funding inputs.
 pub const UNSUPPORTED_FUNDING_LOCK: i8 = 38;
 
+/// Practical decoded-byte budget for one `Process.handle` argv call
+/// (context + intention list). Not the old 64 KiB soft cap; sized for ckb-vm
+/// argv hex expansion (grill: limit = VM processing capability).
+/// Equal to cid-process-executor MAX_HOST_BUFFER (1 MiB host read/write cap).
+/// Split/skip is a preflight for that VM/host buffer limit.
+pub const SSRI_HANDLE_ARGV_BUDGET: usize = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsriError {
     MethodNotFound,
     Incompatible(i8),
     Unusable(String),
+    /// Context alone exceeds [`SSRI_HANDLE_ARGV_BUDGET`]; end round, no settle.
+    ContextTooLarge,
 }
 
 impl fmt::Display for SsriError {
@@ -38,6 +47,7 @@ impl fmt::Display for SsriError {
             SsriError::MethodNotFound => write!(f, "ssri method not found"),
             SsriError::Incompatible(c) => write!(f, "ssri incompatible exit {c}"),
             SsriError::Unusable(m) => write!(f, "ssri unusable: {m}"),
+            SsriError::ContextTooLarge => write!(f, "ssri context exceeds argv budget"),
         }
     }
 }
@@ -150,6 +160,7 @@ pub(crate) fn intention_draft_cell(intent: &ScannedIntention) -> DraftCell {
         intent.capacity,
         intent.type_script.clone(),
         intent.data.clone(),
+        intent.confirmation_block_number,
     )
 }
 
@@ -159,29 +170,90 @@ pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
         out_point: draft.out_point.as_slice().to_vec(),
         output: draft.output.as_slice().to_vec(),
         data: draft.data,
+        confirmation_block_number: intent.confirmation_block_number,
     }
 }
 
-/// Feed intentions through `Process.handle` in chunks of `handle_size`.
+/// Result of one round's `Process.handle` feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandleFeed {
+    /// Context for `Process.assemble`: the last successful handle result, or
+    /// the untouched initial context when no call succeeded.
+    pub context: Vec<u8>,
+    /// True when at least one `Process.handle` call succeeded.
+    pub any_handled: bool,
+}
+
+/// Feed intentions through `Process.handle` in chunks of `handle_size`,
+/// further splitting when the encoded argv payload would exceed
+/// [`SSRI_HANDLE_ARGV_BUDGET`]. A single Intention that still cannot fit with
+/// the current context is skipped. If `context` alone exceeds the budget,
+/// returns [`SsriError::ContextTooLarge`].
+///
+/// Grill 9.7 / 9.8: a failed handle skips exactly the Intentions passed to that
+/// call and the round continues with the remaining chunks. Grill 9.12: the
+/// context stays byte-identical across a failed call. Grill 9.4 / 9.6: an
+/// Intention that still cannot fit alone is skipped and the rest continue.
 pub(crate) fn handle_intentions(
     ssri: &impl SsriHost,
     binary: &[u8],
     mut context: Vec<u8>,
     intentions: &[ScannedIntention],
     handle_size: u32,
-) -> Result<Vec<u8>, SsriError> {
+) -> Result<HandleFeed, SsriError> {
     if handle_size == 0 {
         return Err(SsriError::Unusable("handle_size is 0".into()));
     }
-    let size = handle_size as usize;
-    for chunk in intentions.chunks(size) {
-        let request = HandleRequest {
-            context,
-            intentions: chunk.iter().map(intention_wire_cell).collect(),
-        };
-        context = ssri.handle(binary, &request)?;
+    if context.len() > SSRI_HANDLE_ARGV_BUDGET {
+        return Err(SsriError::ContextTooLarge);
     }
-    Ok(context)
+    let size = handle_size as usize;
+    let mut any_handled = false;
+    let mut i = 0;
+    while i < intentions.len() {
+        let hard_end = (i + size).min(intentions.len());
+        let mut end = hard_end;
+        loop {
+            let wire: Vec<_> = intentions[i..end]
+                .iter()
+                .map(intention_wire_cell)
+                .collect();
+            let intentions_bytes = encode_intention_list(&wire)
+                .map_err(|e| SsriError::Unusable(format!("encode intentions: {e:?}")))?;
+            if context.len().saturating_add(intentions_bytes.len()) <= SSRI_HANDLE_ARGV_BUDGET {
+                let request = HandleRequest {
+                    context: context.clone(),
+                    intentions: wire,
+                };
+                match ssri.handle(binary, &request) {
+                    Ok(next) => {
+                        context = next;
+                        any_handled = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "cid_backend",
+                            event = "ssri.handle_skipped",
+                            fed = end - i,
+                            %error,
+                        );
+                    }
+                }
+                i = end;
+                break;
+            }
+            if end <= i + 1 {
+                // Single Intention still too large with this context — skip it.
+                i += 1;
+                break;
+            }
+            end -= 1;
+        }
+    }
+    Ok(HandleFeed {
+        context,
+        any_handled,
+    })
 }
 
 /// Draft cells for assemble host seeding: fed intentions then Process state.
@@ -195,6 +267,8 @@ pub fn draft_cells_for_feed(
         out_point: live.out_point.clone(),
         output: live.output.clone(),
         data: live.data.clone(),
+        // Process state is not an Intention: no first-order time to carry.
+        confirmation_block_number: 0,
     });
     cells
 }
@@ -228,16 +302,12 @@ pub fn draft_cell_deps_for_batch(
 }
 
 pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
+    // handle_size is a per-call maximum, not a fixed count, and may exceed
+    // max_intentions (grill: e.g. max 5, handle_size 10).
     if plan.max_intentions == 0 || plan.handle_size == 0 {
         return Err(SsriError::Unusable(format!(
             "invalid batch plan max={} handle_size={}",
             plan.max_intentions, plan.handle_size
-        )));
-    }
-    if plan.handle_size > plan.max_intentions {
-        return Err(SsriError::Unusable(format!(
-            "handle_size {} > max_intentions {}",
-            plan.handle_size, plan.max_intentions
         )));
     }
     let _ = plan.order;
@@ -400,6 +470,7 @@ mod tests {
             args,
             lock_code_hash: [0xC1; 32],
             lock_hash_type: ScriptHashType::Type,
+            confirmation_block_number: 0,
         };
 
         let mut below_minimum = intent.clone();
@@ -411,7 +482,8 @@ mod tests {
             &[intent.clone(), below_minimum],
             plan.handle_size,
         )
-        .expect("handle rejects below-minimum without aborting the chunk");
+        .expect("handle rejects below-minimum without aborting the chunk")
+        .context;
         // Accepted intention remains in context; below-minimum is dropped by guest.
         let after_ok = handle_intentions(
             &EmbeddedSsri,
@@ -420,7 +492,8 @@ mod tests {
             std::slice::from_ref(&intent),
             plan.handle_size,
         )
-        .expect("Process.handle accepts valid Intention");
+        .expect("Process.handle accepts valid Intention")
+        .context;
         assert!(
             after_ok.len() >= after_reject.len(),
             "accepted-only context should be at least as large as mixed feed"
@@ -477,7 +550,8 @@ mod tests {
             std::slice::from_ref(&process_beneficiary),
             plan.handle_size,
         )
-        .expect("handle may accept then assemble rejects");
+        .expect("handle may accept then assemble rejects")
+        .context;
         let draft_cell = intention_draft_cell(&process_beneficiary);
         host.insert_cell(draft_cell.out_point, draft_cell.output, draft_cell.data);
         assert!(matches!(

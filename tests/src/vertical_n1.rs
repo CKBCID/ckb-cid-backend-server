@@ -41,7 +41,11 @@ mod tests {
             proc_out.type_().to_opt().map(|t| script_hash32(&t)),
             Some(hash)
         );
-        assert!(tx.header_deps().is_empty(), "must not build timeout_burn");
+        // DigestOk carries each spent Intention's creating-block header dep: a
+        // Process lock may read it with `load_header(i, Source::Input)`, which
+        // only resolves when that hash is in `header_deps`. TimeoutBurn is still
+        // excluded by the input shape above — it needs a User Lock input.
+        assert_eq!(tx.header_deps().len(), 1, "one creating-block header dep");
         assert_eq!(
             ops.len(),
             2,

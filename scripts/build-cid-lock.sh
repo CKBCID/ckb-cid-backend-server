@@ -2,7 +2,7 @@
 # Build the pinned CID lock RISC-V binary (ckb_common_intention_dispatcher).
 set -euo pipefail
 
-PIN="${CID_DISPATCHER_REV:-66f3ecc3ea8517568ba7674a2273c919c9b7692e}"
+PIN="${CID_DISPATCHER_REV:-92d19be9c64136ba865c31deec8fbab27c68dc49}"
 CLANG="${CLANG:-clang-18}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${CID_LOCK_ELF_PATH:-$ROOT/tests/fixtures/ckb_common_intention_dispatcher}"

@@ -13,7 +13,7 @@ mod tests {
     use cid_intention_filter::{BatchPlan, HandleRequest};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload};
-    use ckb_types::packed::Transaction;
+    use ckb_types::packed::{Byte32, Transaction};
     use ckb_types::prelude::*;
 
     use crate::fake_rpc::FakeRpc;
@@ -132,11 +132,15 @@ mod tests {
         let guest = Transaction::from_slice(&assembled).expect("guest assemble molecule");
         assert!(guest.raw().cell_deps().is_empty());
         // Fallback binary has no on-chain code cell. Only the fixture's
-        // configured code dependency should be added to the guest transaction.
+        // configured code dependency should be added to the guest transaction,
+        // plus the creating-block header dep of the spent Intention — the host
+        // attaches it (`rpc.insert_block_hash(0, [0xAB; 32])` above) because a
+        // Process lock may read it with `load_header(index, Source::Input)`.
         let raw = guest
             .raw()
             .as_builder()
             .cell_deps(vec![placeholder_code_dep()].pack())
+            .header_deps(vec![Byte32::from_slice(&[0xAB; 32]).unwrap()].pack())
             .build();
         let merged = guest.as_builder().raw(raw).build();
         let expected_fee = merged.as_slice().len() as u64 + 4;

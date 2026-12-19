@@ -616,6 +616,7 @@ mod tests {
             out_point: live.out_point.clone(),
             output: live.output.clone(),
             data: live.data.clone(),
+            confirmation_block_number: 0,
         };
         let host = seed_host_for_batch(&rpc, &[draft], 7).expect("seed");
         assert_eq!(host.get_block_hash(7), Some([0x77; 32]));
@@ -631,6 +632,7 @@ mod tests {
             out_point: live.out_point.clone(),
             output: live.output.clone(),
             data: live.data.clone(),
+            confirmation_block_number: 0,
         };
         let host = seed_mock_host_for_draft(&rpc, &[draft], Some(7)).expect("seed");
         let got = host.get_cell(live.out_point.as_slice()).unwrap();
@@ -648,6 +650,7 @@ mod tests {
             out_point: out_point.clone(),
             output: CellOutput::new_builder().capacity(1u64.pack()).build(),
             data: vec![],
+            confirmation_block_number: 0,
         };
         let rpc = StubHostRpc::new();
         let err = match seed_mock_host_for_draft(&rpc, &[draft], None) {
@@ -666,6 +669,7 @@ mod tests {
             out_point: live.out_point,
             output: live.output,
             data: live.data,
+            confirmation_block_number: 0,
         };
         let err = match seed_mock_host_for_draft(&rpc, &[draft], Some(5)) {
             Err(e) => e,

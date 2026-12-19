@@ -2,7 +2,7 @@
 
 use crate::assemble::{
     adjust_fee_after_merged_cell_deps, execution_from_assembled, validate_assembled_tx,
-    AssembleError, ExecutionSkeleton,
+    with_confirmation_header_deps, AssembleError, ExecutionSkeleton, HeaderDepError,
 };
 use crate::fee::CidLockIdentity;
 use crate::host_query::HostQueryRpc;
@@ -180,20 +180,29 @@ where
         }
     };
 
-    let context = match handle_intentions(
+    let feed = match handle_intentions(
         ssri,
         &process.binary,
         params.initial_context.clone(),
         batch,
         params.plan.handle_size,
     ) {
-        Ok(ctx) => ctx,
-        Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
-            mark_process_unhealthy(hash, process, state, &mut report);
+        Ok(feed) => feed,
+        Err(SsriError::ContextTooLarge) => {
+            // Grill 9.26: context alone over limit → end round, no settle;
+            // cursor already advanced by the digest loop.
+            tracing::warn!(
+                target: LOG_TARGET,
+                event = "ssri.context_too_large",
+                process_type_hash = %hex_pref(&hash),
+            );
+            report.last_error = Some("Process context exceeds argv budget".into());
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::SkippedNone, report);
         }
         Err(error) => {
+            // Only preflight failures reach here; a failed handle call is
+            // skipped per chunk inside handle_intentions (grill 9.7 / 9.8).
             tracing::warn!(target: LOG_TARGET, event = "ssri.handle_failed",
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.handle: {error}"));
@@ -201,6 +210,15 @@ where
             return (BatchOutcome::Continue, report);
         }
     };
+
+    // Grill 8.10: every handle call was skipped → end the round, no assemble.
+    if !feed.any_handled {
+        tracing::info!(target: LOG_TARGET, event = "ssri.handle_all_skipped",
+            process_type_hash = %hex_pref(&hash), fed = batch.len());
+        report.skipped += batch.len();
+        return (BatchOutcome::SkippedNone, report);
+    }
+    let context = feed.context;
 
     if lease.cancelled() {
         mark_cancelled(&mut report, batch.len());
@@ -424,7 +442,34 @@ fn prepare_execution(
     max_size: usize,
     cid_locks: &[CidLockIdentity],
 ) -> Result<ExecutionSkeleton, PreparationError> {
-    validate_assembled_tx(assembled, fed, process, max_size).map_err(|error| {
+    // The guest cannot know the block hashes of the cells it spends, so the
+    // host attaches them here — before the fee is recomputed, because every
+    // header dep lengthens the transaction.
+    let assembled = match with_confirmation_header_deps(assembled, fed, rpc) {
+        Ok(tx) => tx,
+        Err(HeaderDepError::Lookup(error)) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_lookup_failed",
+                %error);
+            return Err(PreparationError::InputLookup(error));
+        }
+        // A live Intention's creating block always exists, so a missing hash
+        // means node/indexer disagreement. Retry next tick: `Rejected` writes a
+        // permanent fingerprint into `rejected_combos`.
+        Err(HeaderDepError::Missing { number }) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_missing",
+                confirmation_block_number = number);
+            return Err(PreparationError::InputLookup(RpcError::Unavailable(
+                format!("no block hash for Intention confirmation height {number}"),
+            )));
+        }
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, event = "assemble.header_deps_failed", %error);
+            return Err(PreparationError::Rejected(AssembleError::InvalidAssembled(
+                error.to_string(),
+            )));
+        }
+    };
+    validate_assembled_tx(&assembled, fed, process, max_size).map_err(|error| {
         let reason = match error {
             AssembleError::SizeLimit { .. } => "size_limit",
             _ => "guest_tx",
@@ -480,7 +525,7 @@ fn prepare_execution(
         }
         input_capacity += u128::from(cell.capacity());
     }
-    adjust_fee_after_merged_cell_deps(assembled, process, input_capacity)
+    adjust_fee_after_merged_cell_deps(&assembled, process, input_capacity)
         .and_then(|adjusted| execution_from_assembled(&adjusted))
         .map_err(|error| {
             tracing::warn!(target: LOG_TARGET, event = "assemble.fee_adjust_failed", %error);

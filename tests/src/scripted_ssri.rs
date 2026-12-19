@@ -26,6 +26,7 @@ pub struct ScriptedSsri {
     intention_errors: Vec<(OutPoint, i8, Option<u64>)>,
     pair_error: Option<(OutPoint, i8)>,
     assembly_error: Option<AssemblyErrorScript>,
+    skipped_intentions: Vec<OutPoint>,
     additional_input: Mutex<Option<(OutPoint, Option<OutPoint>)>>,
     pub bounds: (u32, u32),
     pub mode: Mode,
@@ -47,6 +48,7 @@ impl ScriptedSsri {
             intention_errors: Vec::new(),
             pair_error: None,
             assembly_error: None,
+            skipped_intentions: Vec::new(),
             additional_input: Mutex::new(None),
             bounds,
             mode,
@@ -103,6 +105,13 @@ impl ScriptedSsri {
         cap: u64,
     ) -> Self {
         self.intention_errors.push((op, code, Some(cap)));
+        self
+    }
+
+    /// Assemble leaves this Intention unspent — models a Process that picks a
+    /// subset at settlement (grill 8.15 same-lock limit).
+    pub fn with_skipped_intention(mut self, op: OutPoint) -> Self {
+        self.skipped_intentions.push(op);
         self
     }
 
@@ -186,6 +195,9 @@ impl SsriHost for ScriptedSsri {
         for cell in &ctx.intentions {
             let op = OutPoint::from_slice(&cell.out_point)
                 .map_err(|e| SsriError::Unusable(format!("out_point: {e:?}")))?;
+            if self.skipped_intentions.contains(&op) {
+                continue;
+            }
             inputs.push(CellInput::new_builder().previous_output(op).build());
         }
         inputs.push(

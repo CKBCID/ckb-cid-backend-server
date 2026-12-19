@@ -283,6 +283,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
     fn below_min_filter_refunds_only_the_rejected_cell() {
         let rpc = FakeRpc::new();
         rpc.insert_cell(code_cell(0xA0, PROC_CODE_ARGS, FIXTURE_ELF.to_vec()));
