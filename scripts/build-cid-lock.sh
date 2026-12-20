@@ -12,7 +12,7 @@ CLEANUP=""
 if [ -z "$SRC" ]; then
   SRC="$(mktemp -d "${TMPDIR:-/tmp}/cid-dispatcher.XXXXXX")"
   CLEANUP="$SRC"
-  git clone --depth 1 https://github.com/ashuralyk/ckb-common-intention-dispatcher "$SRC"
+  git clone --depth 1 https://github.com/CKBCID/ckb-common-intention-dispatcher "$SRC"
   git -C "$SRC" fetch --depth 1 origin "$PIN"
   git -C "$SRC" checkout --detach "$PIN"
 fi

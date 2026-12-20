@@ -2,7 +2,8 @@ use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
 use cid_intention_filter::{
-    decode_table, encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
+    decode_table, encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell,
+    Order,
 };
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
@@ -214,10 +215,7 @@ pub(crate) fn handle_intentions(
         let hard_end = (i + size).min(intentions.len());
         let mut end = hard_end;
         loop {
-            let wire: Vec<_> = intentions[i..end]
-                .iter()
-                .map(intention_wire_cell)
-                .collect();
+            let wire: Vec<_> = intentions[i..end].iter().map(intention_wire_cell).collect();
             let intentions_bytes = encode_intention_list(&wire)
                 .map_err(|e| SsriError::Unusable(format!("encode intentions: {e:?}")))?;
             if context.len().saturating_add(intentions_bytes.len()) <= SSRI_HANDLE_ARGV_BUDGET {
@@ -227,6 +225,9 @@ pub(crate) fn handle_intentions(
                 };
                 match ssri.handle(binary, &request) {
                     Ok(next) => {
+                        if next.len() > SSRI_HANDLE_ARGV_BUDGET {
+                            return Err(SsriError::ContextTooLarge);
+                        }
                         context = next;
                         any_handled = true;
                     }
@@ -712,6 +713,80 @@ mod tests {
             .expect("Process.batch via ckb-vm");
         assert_eq!(plan.max_intentions, 4);
         assert_eq!(plan.handle_size, 4);
+    }
+
+    #[test]
+    fn handle_returning_oversized_context_ends_round_with_context_too_large() {
+        use cid_protocol::{CidArgs, Payload, Script as CidScript};
+        use ckb_types::core::ScriptHashType;
+        use ckb_types::packed::{Byte32, OutPoint};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GrowingContextHost {
+            calls: AtomicUsize,
+        }
+        impl SsriHost for GrowingContextHost {
+            fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+                Ok(Vec::new())
+            }
+            fn get_batch_plan(&self, _: &[u8]) -> Result<BatchPlan, SsriError> {
+                Ok(BatchPlan {
+                    max_intentions: 4,
+                    order: Order::Asc,
+                    handle_size: 1,
+                })
+            }
+            fn handle(&self, _: &[u8], _: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![0xAA; SSRI_HANDLE_ARGV_BUDGET + 1])
+            }
+            fn assemble(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: MockHost,
+            ) -> Result<Option<AssembledTx>, SsriError> {
+                unreachable!("assemble must not run after ContextTooLarge")
+            }
+        }
+
+        let user = CidScript {
+            code_hash: [0x42; 32],
+            hash_type: 1,
+            args: vec![0x01],
+        };
+        let args = CidArgs::new(
+            [0x11; 32],
+            user.clone(),
+            Payload::from_script(&user).unwrap(),
+        );
+        let lock_args = args.encode().unwrap();
+        let make_intent = |idx: u32| ScannedIntention {
+            out_point: OutPoint::new_builder()
+                .tx_hash(Byte32::from_slice(&[0x22; 32]).unwrap())
+                .index(idx.pack())
+                .build(),
+            capacity: 200_0000_0000,
+            type_script: None,
+            data: vec![],
+            lock_args: lock_args.clone(),
+            args: args.clone(),
+            lock_code_hash: [0xC1; 32],
+            lock_hash_type: ScriptHashType::Type,
+            confirmation_block_number: 100,
+        };
+
+        let host = GrowingContextHost {
+            calls: AtomicUsize::new(0),
+        };
+        let err = handle_intentions(&host, &[], vec![], &[make_intent(0), make_intent(1)], 1)
+            .expect_err("oversized context returned by handle must abort with ContextTooLarge");
+        assert_eq!(err, SsriError::ContextTooLarge);
+        assert_eq!(
+            host.calls.load(Ordering::SeqCst),
+            1,
+            "must stop immediately without feeding remaining chunks"
+        );
     }
 
     fn load_example_binary() -> Option<Vec<u8>> {
