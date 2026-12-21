@@ -47,6 +47,8 @@ struct Inner {
     block_hashes: HashMap<u64, [u8; 32]>,
     /// Optional indexer order metadata keyed by out_point bytes.
     cell_index_meta: HashMap<Vec<u8>, (u64, u32)>,
+    /// Committed transactions (packed molecule bytes) by tx hash.
+    transactions: HashMap<[u8; 32], Vec<u8>>,
 }
 
 impl Inner {
@@ -142,6 +144,18 @@ impl FakeRpc {
         inner.block_hashes.insert(number, hash);
         inner.headers_by_number.insert(number, bytes.clone());
         inner.headers_by_hash.insert(hash, bytes);
+    }
+
+    /// Record a committed transaction served by `get_transaction` (2377).
+    pub fn insert_transaction(&self, tx: &TransactionView) {
+        let hash = tx.hash();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(hash.as_slice());
+        self.inner
+            .lock()
+            .unwrap()
+            .transactions
+            .insert(key, tx.data().as_slice().to_vec());
     }
 
     /// Override the synthetic tip hash used when no header was inserted.
@@ -709,6 +723,16 @@ impl Rpc for FakeRpc {
 }
 
 impl HostQueryRpc for FakeRpc {
+    fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .transactions
+            .get(tx_hash)
+            .cloned())
+    }
+
     fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
         let mut inner = self.inner.lock().unwrap();
         *inner.live_cell_reads.entry(out_point.clone()).or_default() += 1;
@@ -842,5 +866,32 @@ mod tests {
         assert_eq!(listed[1].out_point, b.out_point);
         assert_eq!(listed[0].capacity(), 100_0000_0000);
         assert_eq!(rpc.live_cells().len(), 3);
+    }
+
+    #[test]
+    fn fake_rpc_get_transaction_found_and_missing() {
+        let rpc = FakeRpc::default();
+        let tx = ckb_types::core::TransactionBuilder::default()
+            .output(
+                ckb_types::packed::CellOutput::new_builder()
+                    .capacity(1000u64.pack())
+                    .lock(lock_script(CID_CODE, ScriptHashType::Type, vec![0x01]))
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build();
+        rpc.insert_transaction(&tx);
+        let hash: [u8; 32] = tx.hash().unpack();
+        assert_eq!(
+            rpc.get_transaction(&hash).unwrap().as_deref(),
+            Some(tx.data().as_slice())
+        );
+        assert!(rpc.get_transaction(&[0xEE; 32]).unwrap().is_none());
+        let host = cid_backend_core::host_query::RpcHostQuery::new(std::sync::Arc::new(rpc));
+        assert_eq!(
+            HostQuery::get_transaction(&host, &hash).as_deref(),
+            Some(tx.data().as_slice())
+        );
+        assert!(HostQuery::get_transaction(&host, &[0xEE; 32]).is_none());
     }
 }

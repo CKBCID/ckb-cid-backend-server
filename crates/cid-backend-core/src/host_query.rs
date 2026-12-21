@@ -1,6 +1,6 @@
 //! RPC-backed SSRI host-query: [`HostQueryRpc`] plus [`RpcHostQuery`] which
 //! implements the executor [`cid_process_executor::HostQuery`] trait for all
-//! seven syscalls. Live `Process.assemble` passes [`RpcHostQuery`] into
+//! eight syscalls. Live `Process.assemble` passes [`RpcHostQuery`] into
 //! `ProcessExecutor::assemble` (generic over [`HostQuery`]).
 //!
 //! ## Syscall → [`HostQueryRpc`] mapping
@@ -14,6 +14,7 @@
 //! | `get_header_by_number` | 2337 | [`HostQueryRpc::get_header_by_number`] |
 //! | `get_block_hash` | 2347 | [`HostQueryRpc::get_block_hash`] |
 //! | `get_cells` | 2367 | [`HostQueryRpc::get_cells_page`] |
+//! | `get_transaction` | 2377 | [`HostQueryRpc::get_transaction`] |
 
 use crate::rpc::{LiveCell, RpcError};
 use cid_process_executor::host_query::{
@@ -37,6 +38,7 @@ pub const GET_HEADER: u64 = 2327;
 pub const GET_HEADER_BY_NUMBER: u64 = 2337;
 pub const GET_BLOCK_HASH: u64 = 2347;
 pub const GET_CELLS: u64 = 2367;
+pub const GET_TRANSACTION: u64 = 2377;
 
 /// Bounded page size for host `get_cells` pagination (documentation default).
 pub const DEFAULT_HOST_QUERY_PAGE_LIMIT: u32 = 50;
@@ -113,6 +115,16 @@ pub trait HostQueryRpc {
         limit: u32,
         after: &[u8],
     ) -> Result<(Vec<IndexedLiveCell>, Vec<u8>), RpcError>;
+
+    /// CKB RPC `get_transaction`: packed molecule `Transaction` bytes of a
+    /// **committed** transaction (SSRI `get_transaction`, syscall 2377).
+    /// Unknown, pending, proposed or rejected transactions return `Ok(None)`.
+    /// Default: unknown, so RPC doubles that never serve transactions keep
+    /// compiling.
+    fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+        let _ = tx_hash;
+        Ok(None)
+    }
 }
 
 /// Adapter: [`HostQueryRpc`] → executor [`HostQuery`] (all 7 syscalls).
@@ -229,6 +241,11 @@ where
             last_cursor: next,
         };
         serde_molecule::to_vec(&pagination, false).map_err(|_| ExecHostQueryError::Encoding)
+    }
+
+    fn get_transaction(&self, tx_hash: &[u8]) -> Option<Vec<u8>> {
+        let key: [u8; 32] = tx_hash.try_into().ok()?;
+        self.rpc.get_transaction(&key).ok().flatten()
     }
 }
 
@@ -470,6 +487,7 @@ mod tests {
         block_hashes: HashMap<u64, [u8; 32]>,
         headers_by_number: HashMap<u64, Vec<u8>>,
         headers_by_hash: HashMap<[u8; 32], Vec<u8>>,
+        transactions: HashMap<[u8; 32], Vec<u8>>,
         /// All cells for get_cells_page (filtered via MockHost).
         index: Mutex<MockHost>,
     }
@@ -481,6 +499,7 @@ mod tests {
                 block_hashes: HashMap::new(),
                 headers_by_number: HashMap::new(),
                 headers_by_hash: HashMap::new(),
+                transactions: HashMap::new(),
                 index: Mutex::new(MockHost::new()),
             }
         }
@@ -513,6 +532,10 @@ mod tests {
     }
 
     impl HostQueryRpc for StubHostRpc {
+        fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+            Ok(self.transactions.get(tx_hash).cloned())
+        }
+
         fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
             Ok(self.cells.get(out_point.as_slice()).cloned())
         }
@@ -753,6 +776,28 @@ mod tests {
     }
 
     #[test]
+    fn rpc_host_query_get_transaction_found_and_missing() {
+        use ckb_types::packed::{RawTransaction, Transaction};
+        let tx = Transaction::new_builder()
+            .raw(RawTransaction::new_builder().version(0u32.pack()).build())
+            .build();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(tx.calc_tx_hash().as_slice());
+        let mut rpc = StubHostRpc::new();
+        rpc.transactions.insert(hash, tx.as_slice().to_vec());
+        let hq = RpcHostQuery::new(Arc::new(rpc));
+        assert_eq!(
+            HostQuery::get_transaction(&hq, &hash).as_deref(),
+            Some(tx.as_slice())
+        );
+        assert!(HostQuery::get_transaction(&hq, &[0xEE; 32]).is_none());
+        assert!(HostQuery::get_transaction(&hq, &[0xEE; 8]).is_none());
+        // Default HostQueryRpc::get_transaction reports unknown.
+        let bare = RpcHostQuery::new(Arc::new(StubHostRpc::new()));
+        assert!(HostQuery::get_transaction(&bare, &hash).is_none());
+    }
+
+    #[test]
     fn rpc_host_query_get_cells_bounded_pagination_and_script_len_range() {
         let mut rpc = StubHostRpc::new();
         // Two lock-matched cells; one with type (script_len > 0), one without.
@@ -889,4 +934,18 @@ mod tests {
         assert_eq!(json["filter"]["script_len_range"][0], "0x0");
         assert_eq!(json["filter"]["script_len_range"][1], "0x40");
     }
+}
+
+/// RPC double that answers every host query with "unknown". Test helper for
+/// call sites that only need a `HostQueryRpc` to satisfy `handle_live`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct NoRpc;
+
+#[cfg(test)]
+crate::impl_host_query_rpc_stubs!(NoRpc);
+
+#[cfg(test)]
+pub(crate) fn no_rpc() -> std::sync::Arc<NoRpc> {
+    std::sync::Arc::new(NoRpc)
 }

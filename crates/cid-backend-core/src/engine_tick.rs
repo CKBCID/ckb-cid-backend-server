@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::host_query::no_rpc;
     use crate::ssri::{handle_intentions, validate_batch_plan, SsriError, SsriHost};
     use cid_intention_filter::{BatchPlan, HandleRequest, Order};
     use cid_process_executor::{AssembledTx, MockHost};
@@ -120,7 +121,7 @@ mod tests {
             chunks: Mutex::new(Vec::new()),
         };
         let items: Vec<_> = (1..=5).map(scanned).collect();
-        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        let feed = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2).unwrap();
         assert_eq!(*ssri.handles.lock().unwrap(), 3);
         assert_eq!(*ssri.chunks.lock().unwrap(), vec![2, 2, 1]);
         assert!(feed.any_handled);
@@ -175,7 +176,7 @@ mod tests {
             calls: Mutex::new(0),
         };
         let items: Vec<_> = (1..=5).map(scanned).collect();
-        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        let feed = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2).unwrap();
         // Three calls still ran; the second chunk was skipped, not the round.
         assert_eq!(*ssri.calls.lock().unwrap(), 3);
         assert!(feed.any_handled);
@@ -191,7 +192,7 @@ mod tests {
         };
         // handle_size covers the whole window, so the single call fails.
         let items: Vec<_> = (1..=2).map(scanned).collect();
-        let feed = handle_intentions(&ssri, &[], vec![0x01], &items, 2).unwrap();
+        let feed = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2).unwrap();
         assert!(!feed.any_handled);
         assert_eq!(feed.context, vec![0x01], "context must stay untouched");
     }

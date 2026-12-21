@@ -75,6 +75,22 @@ pub trait SsriHost {
     fn new_context(&self, binary: &[u8]) -> Result<Vec<u8>, SsriError>;
     fn get_batch_plan(&self, binary: &[u8]) -> Result<BatchPlan, SsriError>;
     fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError>;
+    /// Live `Process.handle`: the guest may issue host queries (e.g.
+    /// `get_transaction`, 2377) against `rpc`. Default: plain `handle`, whose
+    /// guest sees an empty host.
+    fn handle_live<R>(
+        &self,
+        rpc: Arc<R>,
+        binary: &[u8],
+        request: &HandleRequest,
+    ) -> Result<Vec<u8>, SsriError>
+    where
+        R: HostQueryRpc + Send + Sync + 'static,
+    {
+        let _ = rpc;
+        self.handle(binary, request)
+    }
+
     fn assemble(
         &self,
         binary: &[u8],
@@ -118,6 +134,20 @@ impl SsriHost for EmbeddedSsri {
     fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
         ProcessExecutor::new(binary.to_vec())
             .handle(request)
+            .map_err(map_executor_error)
+    }
+
+    fn handle_live<R>(
+        &self,
+        rpc: Arc<R>,
+        binary: &[u8],
+        request: &HandleRequest,
+    ) -> Result<Vec<u8>, SsriError>
+    where
+        R: HostQueryRpc + Send + Sync + 'static,
+    {
+        ProcessExecutor::new(binary.to_vec())
+            .handle_with_host(request, RpcHostQuery::new(rpc))
             .map_err(map_executor_error)
     }
 
@@ -195,8 +225,9 @@ pub(crate) struct HandleFeed {
 /// call and the round continues with the remaining chunks. Grill 9.12: the
 /// context stays byte-identical across a failed call. Grill 9.4 / 9.6: an
 /// Intention that still cannot fit alone is skipped and the rest continue.
-pub(crate) fn handle_intentions(
+pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
     ssri: &impl SsriHost,
+    rpc: Arc<R>,
     binary: &[u8],
     mut context: Vec<u8>,
     intentions: &[ScannedIntention],
@@ -223,7 +254,7 @@ pub(crate) fn handle_intentions(
                     context: context.clone(),
                     intentions: wire,
                 };
-                match ssri.handle(binary, &request) {
+                match ssri.handle_live(rpc.clone(), binary, &request) {
                     Ok(next) => {
                         if next.len() > SSRI_HANDLE_ARGV_BUDGET {
                             return Err(SsriError::ContextTooLarge);
@@ -318,6 +349,7 @@ pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_query::no_rpc;
     use cid_process_executor::ExecutorError;
 
     #[test]
@@ -478,6 +510,7 @@ mod tests {
         below_minimum.capacity -= 1;
         let after_reject = handle_intentions(
             &EmbeddedSsri,
+            no_rpc(),
             &bin,
             context.clone(),
             &[intent.clone(), below_minimum],
@@ -488,6 +521,7 @@ mod tests {
         // Accepted intention remains in context; below-minimum is dropped by guest.
         let after_ok = handle_intentions(
             &EmbeddedSsri,
+            no_rpc(),
             &bin,
             context,
             std::slice::from_ref(&intent),
@@ -546,6 +580,7 @@ mod tests {
         process_beneficiary.lock_args = process_beneficiary.args.encode().unwrap();
         let bad_ctx = handle_intentions(
             &EmbeddedSsri,
+            no_rpc(),
             &bin,
             EmbeddedSsri.new_context(&bin).unwrap(),
             std::slice::from_ref(&process_beneficiary),
@@ -779,8 +814,15 @@ mod tests {
         let host = GrowingContextHost {
             calls: AtomicUsize::new(0),
         };
-        let err = handle_intentions(&host, &[], vec![], &[make_intent(0), make_intent(1)], 1)
-            .expect_err("oversized context returned by handle must abort with ContextTooLarge");
+        let err = handle_intentions(
+            &host,
+            no_rpc(),
+            &[],
+            vec![],
+            &[make_intent(0), make_intent(1)],
+            1,
+        )
+        .expect_err("oversized context returned by handle must abort with ContextTooLarge");
         assert_eq!(err, SsriError::ContextTooLarge);
         assert_eq!(
             host.calls.load(Ordering::SeqCst),
