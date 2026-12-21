@@ -527,13 +527,41 @@ impl HostQueryRpc for CkbRpc {
         if status != "committed" {
             return Ok(None);
         }
-        let tx = result
+        let tx_json = result
             .get("transaction")
             .filter(|t| !t.is_null())
             .ok_or_else(|| {
                 RpcError::Unavailable("get_transaction: committed tx missing transaction".into())
             })?;
-        Ok(Some(json_transaction_to_molecule(tx)?))
+        let tx_bytes = json_transaction_to_molecule(tx_json)?;
+        let tx = ckb_types::packed::Transaction::from_slice(&tx_bytes).map_err(|_| {
+            RpcError::Unavailable("get_transaction: rebuilt transaction invalid".into())
+        })?;
+        // Always bind the rebuilt transaction to the *requested* hash, even when
+        // the JSON omits `hash` or a malicious/buggy node returns another tx.
+        let actual = tx.calc_tx_hash();
+        if actual.as_slice() != tx_hash.as_slice() {
+            return Err(RpcError::Unavailable(
+                "get_transaction: transaction hash does not match request".into(),
+            ));
+        }
+        let block_hash_hex = result
+            .pointer("/tx_status/block_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::Unavailable("get_transaction: committed tx missing block_hash".into())
+            })?;
+        let block_hash_bytes = decode_hex(block_hash_hex)?;
+        let block_hash: [u8; 32] = block_hash_bytes.as_slice().try_into().map_err(|_| {
+            RpcError::Unavailable("get_transaction: block_hash not 32 bytes".into())
+        })?;
+        let block_number = committed_block_number(self, &result, &block_hash)?;
+        let encoded =
+            cid_process_executor::encode_transaction_query_result(block_number, &tx_bytes)
+                .map_err(|_| {
+                    RpcError::Unavailable("get_transaction: encode TransactionQueryResult".into())
+                })?;
+        Ok(Some(encoded))
     }
 
     fn get_cells_page(
@@ -576,7 +604,8 @@ impl HostQueryRpc for CkbRpc {
 }
 
 /// Pack a CKB JSON-RPC 'transaction' object (TransactionView) into molecule
-/// 'Transaction' bytes for the SSRI 'get_transaction' host query.
+/// 'Transaction' bytes. Callers must still bind `calc_tx_hash()` to the
+/// requested hash (see `HostQueryRpc::get_transaction`).
 fn json_transaction_to_molecule(v: &Value) -> Result<Vec<u8>, RpcError> {
     use ckb_types::packed::{
         Byte32Vec, BytesVec, CellDep, CellInput, CellOutputVec, RawTransaction, Transaction,
@@ -3228,6 +3257,7 @@ mod tests {
 
     #[test]
     fn host_query_get_transaction_committed_pending_and_missing() {
+        use cid_process_executor::TransactionQueryResult;
         use ckb_types::packed::Transaction;
         let tx = ckb_types::core::TransactionBuilder::default()
             .output(
@@ -3257,25 +3287,35 @@ mod tests {
         let view = transaction_view_json(&tx);
         let tx_hash: [u8; 32] = tx.hash().unpack();
         let committed = view.clone();
+        let want_hash = hex_bytes(&tx_hash);
+        let other_hash = hex_bytes(&[0x03; 32]);
         let url = spawn_mock(Arc::new(move |method, params| {
             assert_eq!(method, "get_transaction");
             let h = params[0].as_str().unwrap_or("").to_string();
-            if h == hex_bytes(&[0x01; 32]) {
-                Ok(
-                    json!({"transaction": committed, "tx_status": {"status": "committed", "block_hash": hex_bytes(&[0x02; 32])}}),
-                )
-            } else if h == hex_bytes(&[0x03; 32]) {
+            if h == want_hash {
+                Ok(json!({
+                    "transaction": committed,
+                    "tx_status": {
+                        "status": "committed",
+                        "block_hash": hex_bytes(&[0x02; 32]),
+                        "block_number": "0x2a"
+                    }
+                }))
+            } else if h == other_hash {
                 Ok(json!({"transaction": committed, "tx_status": {"status": "proposed"}}))
             } else {
                 Ok(Value::Null)
             }
         }));
         let rpc = CkbRpc::new(&url, &url);
-        let got = HostQueryRpc::get_transaction(&rpc, &[0x01; 32])
+        let got = HostQueryRpc::get_transaction(&rpc, &tx_hash)
             .unwrap()
             .expect("committed tx");
-        assert_eq!(got, tx.data().as_slice());
-        let parsed = Transaction::from_slice(&got).unwrap();
+        let decoded: TransactionQueryResult =
+            serde_molecule::from_slice(&got, false).expect("decode");
+        assert_eq!(decoded.block_number, 42);
+        assert_eq!(decoded.transaction, tx.data().as_slice());
+        let parsed = Transaction::from_slice(&decoded.transaction).unwrap();
         assert_eq!(parsed.raw().outputs().len(), 1);
         assert!(HostQueryRpc::get_transaction(&rpc, &[0x03; 32])
             .unwrap()
@@ -3286,10 +3326,123 @@ mod tests {
 
         let host =
             cid_backend_core::host_query::RpcHostQuery::new(Arc::new(CkbRpc::new(&url, &url)));
-        assert_eq!(
-            HostQuery::get_transaction(&host, &[0x01; 32]).as_deref(),
-            Some(tx.data().as_slice())
+        let host_got = HostQuery::get_transaction(&host, &tx_hash)
+            .expect("ok")
+            .expect("present");
+        let host_decoded: TransactionQueryResult =
+            serde_molecule::from_slice(&host_got, false).expect("decode");
+        assert_eq!(host_decoded.transaction, tx.data().as_slice());
+        assert_eq!(host_decoded.block_number, 42);
+    }
+
+    #[test]
+    fn host_query_get_transaction_rejects_hash_mismatch() {
+        let tx = ckb_types::core::TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1000u64.pack())
+                    .lock(
+                        Script::new_builder()
+                            .code_hash([0x11; 32].pack())
+                            .hash_type(ScriptHashType::Type.into())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(ckb_types::packed::Bytes::default())
+            .build();
+        let view = transaction_view_json(&tx);
+        let wrong_request = [0x01u8; 32];
+        let url = spawn_mock(Arc::new(move |method, _params| {
+            assert_eq!(method, "get_transaction");
+            // Node returns a valid different transaction for the requested hash.
+            Ok(json!({
+                "transaction": view,
+                "tx_status": {
+                    "status": "committed",
+                    "block_hash": hex_bytes(&[0x02; 32]),
+                    "block_number": "0x1"
+                }
+            }))
+        }));
+        let rpc = CkbRpc::new(&url, &url);
+        let err = HostQueryRpc::get_transaction(&rpc, &wrong_request).unwrap_err();
+        assert!(err.to_string().contains("does not match request"), "{err}");
+    }
+
+    #[test]
+    fn host_query_get_transaction_rejects_mismatched_declared_hash() {
+        let tx = ckb_types::core::TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1000u64.pack())
+                    .lock(
+                        Script::new_builder()
+                            .code_hash([0x11; 32].pack())
+                            .hash_type(ScriptHashType::Type.into())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(ckb_types::packed::Bytes::default())
+            .build();
+        let mut view = transaction_view_json(&tx);
+        // Declared JSON hash disagrees with the rebuilt molecule hash.
+        view["hash"] = json!(hex_bytes(&[0xEE; 32]));
+        let tx_hash: [u8; 32] = tx.hash().unpack();
+        let url = spawn_mock(Arc::new(move |method, _params| {
+            assert_eq!(method, "get_transaction");
+            Ok(json!({
+                "transaction": view,
+                "tx_status": {"status": "committed", "block_hash": hex_bytes(&[0x02; 32]), "block_number": "0x1"}
+            }))
+        }));
+        let rpc = CkbRpc::new(&url, &url);
+        let err = HostQueryRpc::get_transaction(&rpc, &tx_hash).unwrap_err();
+        assert!(
+            err.to_string().contains("hash mismatch")
+                || err.to_string().contains("does not match request"),
+            "{err}"
         );
-        let _ = tx_hash;
+    }
+
+    #[test]
+    fn host_query_get_transaction_ok_without_declared_hash() {
+        use cid_process_executor::TransactionQueryResult;
+        let tx = ckb_types::core::TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1000u64.pack())
+                    .lock(
+                        Script::new_builder()
+                            .code_hash([0x11; 32].pack())
+                            .hash_type(ScriptHashType::Type.into())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(ckb_types::packed::Bytes::default())
+            .build();
+        let mut view = transaction_view_json(&tx);
+        view.as_object_mut().unwrap().remove("hash");
+        let tx_hash: [u8; 32] = tx.hash().unpack();
+        let url = spawn_mock(Arc::new(move |method, _params| {
+            assert_eq!(method, "get_transaction");
+            Ok(json!({
+                "transaction": view,
+                "tx_status": {"status": "committed", "block_hash": hex_bytes(&[0x02; 32]), "block_number": "0x7"}
+            }))
+        }));
+        let rpc = CkbRpc::new(&url, &url);
+        let got = HostQueryRpc::get_transaction(&rpc, &tx_hash)
+            .unwrap()
+            .expect("committed");
+        let decoded: TransactionQueryResult =
+            serde_molecule::from_slice(&got, false).expect("decode");
+        assert_eq!(decoded.block_number, 7);
+        assert_eq!(decoded.transaction, tx.data().as_slice());
     }
 }

@@ -116,18 +116,19 @@ pub trait HostQueryRpc {
         after: &[u8],
     ) -> Result<(Vec<IndexedLiveCell>, Vec<u8>), RpcError>;
 
-    /// CKB RPC `get_transaction`: packed molecule `Transaction` bytes of a
-    /// **committed** transaction (SSRI `get_transaction`, syscall 2377).
-    /// Unknown, pending, proposed or rejected transactions return `Ok(None)`.
-    /// Default: unknown, so RPC doubles that never serve transactions keep
-    /// compiling.
+    /// CKB RPC `get_transaction`: serde_molecule `TransactionQueryResult`
+    /// bytes (`{ block_number, transaction }`) of a **committed** transaction
+    /// (SSRI `get_transaction`, syscall 2377). Unknown, pending, proposed or
+    /// rejected transactions return `Ok(None)`. RPC/transport/decode failures
+    /// return `Err`. Default: unknown, so RPC doubles that never serve
+    /// transactions keep compiling.
     fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
         let _ = tx_hash;
         Ok(None)
     }
 }
 
-/// Adapter: [`HostQueryRpc`] → executor [`HostQuery`] (all 7 syscalls).
+/// Adapter: [`HostQueryRpc`] → executor [`HostQuery`] (all 8 syscalls).
 ///
 /// Holds [`Arc`] so it satisfies `ProcessExecutor::assemble`'s
 /// `H: HostQuery + Send + 'static` bound on the live path.
@@ -243,9 +244,16 @@ where
         serde_molecule::to_vec(&pagination, false).map_err(|_| ExecHostQueryError::Encoding)
     }
 
-    fn get_transaction(&self, tx_hash: &[u8]) -> Option<Vec<u8>> {
-        let key: [u8; 32] = tx_hash.try_into().ok()?;
-        self.rpc.get_transaction(&key).ok().flatten()
+    fn get_transaction(&self, tx_hash: &[u8]) -> Result<Option<Vec<u8>>, ExecHostQueryError> {
+        let Ok(key) = <[u8; 32]>::try_from(tx_hash) else {
+            return Ok(None);
+        };
+        match self.rpc.get_transaction(&key) {
+            Ok(v) => Ok(v),
+            // Genuine absence is Ok(None) from the RPC layer. Any Err here is a
+            // transport/decode/node failure and must not look like "missing".
+            Err(_) => Err(ExecHostQueryError::Unavailable),
+        }
     }
 }
 
@@ -487,7 +495,8 @@ mod tests {
         block_hashes: HashMap<u64, [u8; 32]>,
         headers_by_number: HashMap<u64, Vec<u8>>,
         headers_by_hash: HashMap<[u8; 32], Vec<u8>>,
-        transactions: HashMap<[u8; 32], Vec<u8>>,
+        transactions: HashMap<[u8; 32], (u64, Vec<u8>)>,
+        fail_transactions: bool,
         /// All cells for get_cells_page (filtered via MockHost).
         index: Mutex<MockHost>,
     }
@@ -500,6 +509,7 @@ mod tests {
                 headers_by_number: HashMap::new(),
                 headers_by_hash: HashMap::new(),
                 transactions: HashMap::new(),
+                fail_transactions: false,
                 index: Mutex::new(MockHost::new()),
             }
         }
@@ -533,7 +543,15 @@ mod tests {
 
     impl HostQueryRpc for StubHostRpc {
         fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
-            Ok(self.transactions.get(tx_hash).cloned())
+            if self.fail_transactions {
+                return Err(RpcError::Unavailable("injected".into()));
+            }
+            let Some((block_number, tx)) = self.transactions.get(tx_hash).cloned() else {
+                return Ok(None);
+            };
+            cid_process_executor::encode_transaction_query_result(block_number, &tx)
+                .map(Some)
+                .map_err(|_| RpcError::Unavailable("encode".into()))
         }
 
         fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
@@ -777,6 +795,7 @@ mod tests {
 
     #[test]
     fn rpc_host_query_get_transaction_found_and_missing() {
+        use cid_process_executor::TransactionQueryResult;
         use ckb_types::packed::{RawTransaction, Transaction};
         let tx = Transaction::new_builder()
             .raw(RawTransaction::new_builder().version(0u32.pack()).build())
@@ -784,17 +803,37 @@ mod tests {
         let mut hash = [0u8; 32];
         hash.copy_from_slice(tx.calc_tx_hash().as_slice());
         let mut rpc = StubHostRpc::new();
-        rpc.transactions.insert(hash, tx.as_slice().to_vec());
+        rpc.transactions.insert(hash, (11, tx.as_slice().to_vec()));
         let hq = RpcHostQuery::new(Arc::new(rpc));
+        let got = HostQuery::get_transaction(&hq, &hash)
+            .expect("ok")
+            .expect("present");
+        let decoded: TransactionQueryResult =
+            serde_molecule::from_slice(&got, false).expect("decode");
+        assert_eq!(decoded.block_number, 11);
+        assert_eq!(decoded.transaction, tx.as_slice());
         assert_eq!(
-            HostQuery::get_transaction(&hq, &hash).as_deref(),
-            Some(tx.as_slice())
+            HostQuery::get_transaction(&hq, &[0xEE; 32]).expect("ok"),
+            None
         );
-        assert!(HostQuery::get_transaction(&hq, &[0xEE; 32]).is_none());
-        assert!(HostQuery::get_transaction(&hq, &[0xEE; 8]).is_none());
+        assert_eq!(
+            HostQuery::get_transaction(&hq, &[0xEE; 8]).expect("ok"),
+            None
+        );
         // Default HostQueryRpc::get_transaction reports unknown.
         let bare = RpcHostQuery::new(Arc::new(StubHostRpc::new()));
-        assert!(HostQuery::get_transaction(&bare, &hash).is_none());
+        assert_eq!(HostQuery::get_transaction(&bare, &hash).expect("ok"), None);
+
+        let mut failing = StubHostRpc::new();
+        failing
+            .transactions
+            .insert(hash, (11, tx.as_slice().to_vec()));
+        failing.fail_transactions = true;
+        let hq_fail = RpcHostQuery::new(Arc::new(failing));
+        assert!(matches!(
+            HostQuery::get_transaction(&hq_fail, &hash),
+            Err(ExecHostQueryError::Unavailable)
+        ));
     }
 
     #[test]

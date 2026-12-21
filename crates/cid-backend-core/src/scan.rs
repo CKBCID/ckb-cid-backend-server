@@ -82,7 +82,10 @@ fn decode_one(cell: &LiveCell) -> Option<ScannedIntention> {
     decode_one_with_height(cell, 0)
 }
 
-fn decode_one_with_height(cell: &LiveCell, confirmation_block_number: u64) -> Option<ScannedIntention> {
+fn decode_one_with_height(
+    cell: &LiveCell,
+    confirmation_block_number: u64,
+) -> Option<ScannedIntention> {
     let lock = cell.lock();
     let lock_args: Vec<u8> = lock.args().unpack();
     let args = CidArgs::decode(&lock_args).ok()?;

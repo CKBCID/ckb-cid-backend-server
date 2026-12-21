@@ -47,8 +47,10 @@ struct Inner {
     block_hashes: HashMap<u64, [u8; 32]>,
     /// Optional indexer order metadata keyed by out_point bytes.
     cell_index_meta: HashMap<Vec<u8>, (u64, u32)>,
-    /// Committed transactions (packed molecule bytes) by tx hash.
-    transactions: HashMap<[u8; 32], Vec<u8>>,
+    /// Committed transactions (block number + packed molecule bytes) by tx hash.
+    transactions: HashMap<[u8; 32], (u64, Vec<u8>)>,
+    /// Injected RPC failure for `HostQueryRpc::get_transaction`.
+    fail_transaction_queries: bool,
 }
 
 impl Inner {
@@ -146,8 +148,14 @@ impl FakeRpc {
         inner.headers_by_hash.insert(hash, bytes);
     }
 
-    /// Record a committed transaction served by `get_transaction` (2377).
+    /// Record a committed transaction served by `get_transaction` (2377) at tip.
     pub fn insert_transaction(&self, tx: &TransactionView) {
+        let tip = self.inner.lock().unwrap().tip;
+        self.insert_transaction_at(tx, tip);
+    }
+
+    /// Record a committed transaction at an explicit block number.
+    pub fn insert_transaction_at(&self, tx: &TransactionView, block_number: u64) {
         let hash = tx.hash();
         let mut key = [0u8; 32];
         key.copy_from_slice(hash.as_slice());
@@ -155,7 +163,11 @@ impl FakeRpc {
             .lock()
             .unwrap()
             .transactions
-            .insert(key, tx.data().as_slice().to_vec());
+            .insert(key, (block_number, tx.data().as_slice().to_vec()));
+    }
+
+    pub fn fail_transaction_queries(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_transaction_queries = fail;
     }
 
     /// Override the synthetic tip hash used when no header was inserted.
@@ -724,13 +736,18 @@ impl Rpc for FakeRpc {
 
 impl HostQueryRpc for FakeRpc {
     fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .transactions
-            .get(tx_hash)
-            .cloned())
+        let inner = self.inner.lock().unwrap();
+        if inner.fail_transaction_queries {
+            return Err(RpcError::Unavailable(
+                "injected get_transaction unavailable".into(),
+            ));
+        }
+        let Some((block_number, tx)) = inner.transactions.get(tx_hash).cloned() else {
+            return Ok(None);
+        };
+        cid_process_executor::encode_transaction_query_result(block_number, &tx)
+            .map(Some)
+            .map_err(|_| RpcError::Unavailable("encode TransactionQueryResult".into()))
     }
 
     fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
@@ -880,18 +897,34 @@ mod tests {
             )
             .output_data(ckb_types::packed::Bytes::default())
             .build();
-        rpc.insert_transaction(&tx);
+        rpc.insert_transaction_at(&tx, 9);
         let hash: [u8; 32] = tx.hash().unpack();
-        assert_eq!(
-            rpc.get_transaction(&hash).unwrap().as_deref(),
-            Some(tx.data().as_slice())
-        );
+        let got = rpc.get_transaction(&hash).unwrap().expect("present");
+        let decoded: cid_process_executor::TransactionQueryResult =
+            serde_molecule::from_slice(&got, false).unwrap();
+        assert_eq!(decoded.block_number, 9);
+        assert_eq!(decoded.transaction, tx.data().as_slice());
         assert!(rpc.get_transaction(&[0xEE; 32]).unwrap().is_none());
         let host = cid_backend_core::host_query::RpcHostQuery::new(std::sync::Arc::new(rpc));
+        let host_got = HostQuery::get_transaction(&host, &hash)
+            .expect("ok")
+            .expect("present");
+        let host_decoded: cid_process_executor::TransactionQueryResult =
+            serde_molecule::from_slice(&host_got, false).unwrap();
+        assert_eq!(host_decoded.transaction, tx.data().as_slice());
         assert_eq!(
-            HostQuery::get_transaction(&host, &hash).as_deref(),
-            Some(tx.data().as_slice())
+            HostQuery::get_transaction(&host, &[0xEE; 32]).expect("ok"),
+            None
         );
-        assert!(HostQuery::get_transaction(&host, &[0xEE; 32]).is_none());
+
+        // Transient RPC failure must surface as Unavailable, not missing.
+        let rpc2 = FakeRpc::new();
+        rpc2.insert_transaction(&tx);
+        rpc2.fail_transaction_queries(true);
+        let host2 = cid_backend_core::host_query::RpcHostQuery::new(std::sync::Arc::new(rpc2));
+        assert!(matches!(
+            HostQuery::get_transaction(&host2, &hash),
+            Err(cid_process_executor::HostQueryError::Unavailable)
+        ));
     }
 }

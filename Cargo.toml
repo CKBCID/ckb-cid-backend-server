@@ -12,7 +12,7 @@ log = "0.4"
 tracing = "0.1"
 # Pinned to dispatcher feat/process-timeout-from-state-cell (Process-configured
 # timeout + Intention confirmation height in the handle wire).
-cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "c77d7ad84caad39609b95c6cba2af45154dd67a2" }
-cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "c77d7ad84caad39609b95c6cba2af45154dd67a2" }
-cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "c77d7ad84caad39609b95c6cba2af45154dd67a2" }
-cid-process-example-policy = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "c77d7ad84caad39609b95c6cba2af45154dd67a2" }
+cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf" }
+cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf" }
+cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf" }
+cid-process-example-policy = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf" }
