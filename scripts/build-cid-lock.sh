@@ -2,7 +2,7 @@
 # Build the pinned CID lock RISC-V binary (ckb_common_intention_dispatcher).
 set -euo pipefail
 
-PIN="${CID_DISPATCHER_REV:-92d19be9c64136ba865c31deec8fbab27c68dc49}"
+PIN="${CID_DISPATCHER_REV:-9259c677a84ac075392e264b93b6573a180cefcf}"
 CLANG="${CLANG:-clang-18}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${CID_LOCK_ELF_PATH:-$ROOT/tests/fixtures/ckb_common_intention_dispatcher}"
@@ -12,7 +12,7 @@ CLEANUP=""
 if [ -z "$SRC" ]; then
   SRC="$(mktemp -d "${TMPDIR:-/tmp}/cid-dispatcher.XXXXXX")"
   CLEANUP="$SRC"
-  git clone --depth 1 https://github.com/ashuralyk/ckb-common-intention-dispatcher "$SRC"
+  git clone --depth 1 https://github.com/CKBCID/ckb-common-intention-dispatcher "$SRC"
   git -C "$SRC" fetch --depth 1 origin "$PIN"
   git -C "$SRC" checkout --detach "$PIN"
 fi

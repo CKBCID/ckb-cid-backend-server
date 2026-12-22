@@ -182,6 +182,7 @@ where
 
     let feed = match handle_intentions(
         ssri,
+        rpc.clone(),
         &process.binary,
         params.initial_context.clone(),
         batch,

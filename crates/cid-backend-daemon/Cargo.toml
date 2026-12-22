@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 cid-backend-core = { path = "../cid-backend-core" }
+cid-process-executor = { workspace = true }
 ckb-types = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
