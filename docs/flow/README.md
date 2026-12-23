@@ -1,6 +1,6 @@
 # How the CID backend modules work together
 
-[Download MP4](backend-flow.mp4?raw=true) · [English SRT](backend-flow.en.srt) · [中文字幕](backend-flow.zh.srt) · [Architecture diagram](../../README.md#architecture)
+[English SRT](backend-flow.en.srt) · [中文字幕](backend-flow.zh.srt) · [Architecture diagram](../../README.md#architecture)
 
 How can one backend serve apps with different rules? The daemon connects to
 CKB. The core schedules batches and tracks transactions. Each app supplies
@@ -38,7 +38,7 @@ of 24 confirmations. The commit block counts as confirmation one.
 
 ## The Spore example
 
-Watch the last three chapters on their own (64 sec) or [download the clip](spore-blind-box.mp4?raw=true).
+Watch the last three chapters on their own (64 sec).
 
 https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
 
@@ -100,8 +100,13 @@ npm run render
 ```
 
 The draft goes to `out/draft.mp4` at half resolution. The full render
-updates the 1080p MP4, both SRT files and the GIF here. Set `CHROME_PATH`
-to use an existing browser and `RENDER_WORKERS` to limit parallelism.
+writes a local 1080p MP4 and updates both SRT files and the preview GIF.
+Git ignores MP4 files. To publish a new version, upload it as a GitHub
+attachment and replace its standalone URL in this guide and in the
+backend and contract READMEs.
+
+Set `CHROME_PATH` to use an existing browser and `RENDER_WORKERS` to
+limit parallelism.
 [render.mjs](render.mjs) adds the audio cues, normalizes the mix and
 embeds chapters and subtitles. After changing the visible captions,
 render the picture again.

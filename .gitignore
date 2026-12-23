@@ -6,3 +6,6 @@ tests/fixtures/always_success
 tests/fixtures/xudt
 .cid-dispatcher-src/
 .local-ckb/
+
+# Publish videos as GitHub attachments.
+*.mp4

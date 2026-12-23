@@ -12,7 +12,7 @@ Unmute for English narration. English and Chinese subtitles are visible througho
 
 https://github.com/user-attachments/assets/85edb17a-6357-4416-9649-a08259fb6172
 
-[Follow the code](docs/flow/README.md#follow-the-code) · [Jump to the Spore example](#spore-blind-box) · [Download MP4](docs/flow/backend-flow.mp4?raw=true)
+[Follow the code](docs/flow/README.md#follow-the-code) · [Jump to the Spore example](#spore-blind-box)
 
 ## Architecture
 
@@ -106,7 +106,7 @@ Watch the 64-second example to see how the Spore reaches the buyer’s wallet.
 
 https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
 
-[Follow the transactions in the code](docs/flow/README.md#the-spore-example) · [Download MP4](docs/flow/spore-blind-box.mp4?raw=true)
+[Follow the transactions in the code](docs/flow/README.md#the-spore-example)
 
 1. The app records the chosen box and recipient. The wallet broadcasts a
    transaction to CKB that creates a 600 CKB Intention cell.
