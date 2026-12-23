@@ -1,0 +1,368 @@
+[
+  {
+    "tag": "Overview",
+    "title": "How the modules work together",
+    "source": "cid-backend-daemon  /  cid-backend-core",
+    "seconds": 18.3,
+    "cues": [
+      {
+        "at": 0,
+        "start": 0,
+        "en": "How can one backend serve apps with completely different rules?",
+        "zh": "不同应用的规则各不相同，怎么共用一套 Backend？"
+      },
+      {
+        "at": 5.15,
+        "start": 4.718,
+        "en": "In the CID backend, the daemon connects to CKB.",
+        "zh": "在 CID Backend 里，守护进程负责连接 CKB。"
+      },
+      {
+        "at": 9.95,
+        "start": 8.466,
+        "en": "The core coordinates the work.",
+        "zh": "核心模块负责调度和协调。"
+      },
+      {
+        "at": 12.95,
+        "start": 10.464,
+        "en": "And each app supplies its own rules in a contract called a Process.",
+        "zh": "每个应用把自己的规则写在一个叫作 Process 的合约里。"
+      }
+    ]
+  },
+  {
+    "tag": "Workers",
+    "title": "One scheduler, independent workers",
+    "source": "registry.rs  /  digest_loop.rs  /  workers.rs",
+    "seconds": 20.1,
+    "cues": [
+      {
+        "at": 0,
+        "start": 15.466,
+        "en": "The daemon reads the registry and starts one worker for each Process.",
+        "zh": "守护进程读取注册表，为每个 Process 启动一个 Worker。"
+      },
+      {
+        "at": 5.7,
+        "start": 19.596,
+        "en": "A scheduler called the digest loop hands out batches.",
+        "zh": "调度器 DigestLoop 负责分派批次。"
+      },
+      {
+        "at": 9.75,
+        "start": 23.113,
+        "en": "While one worker is busy, the loop can send work to another.",
+        "zh": "一个 Worker 处理批次时，调度器可以给另一个分派任务。"
+      },
+      {
+        "at": 15.5,
+        "start": 26.72,
+        "en": "Each worker remembers where its last scan left off.",
+        "zh": "每个 Worker 都会保存自己的扫描进度。"
+      }
+    ]
+  },
+  {
+    "tag": "Chain",
+    "title": "Two ways to read CKB",
+    "source": "ckb_rpc.rs  /  process.rs  /  scan.rs",
+    "seconds": 20,
+    "cues": [
+      {
+        "at": 0,
+        "start": 30.413,
+        "en": "So where does that work come from?",
+        "zh": "那么，这些任务从哪儿来？"
+      },
+      {
+        "at": 2.6,
+        "start": 32.987,
+        "en": "Users put requests on CKB as Intention cells.",
+        "zh": "用户在 CKB 上创建 Intention Cell，提出请求。"
+      },
+      {
+        "at": 6.75,
+        "start": 36.803,
+        "en": "The scanner finds those cells through the indexer,",
+        "zh": "扫描器通过索引器找到这些 Cell，"
+      },
+      {
+        "at": 10.2,
+        "start": 39.516,
+        "en": "and matches each one to the Process the user chose.",
+        "zh": "再根据用户选定的 Process 逐个匹配。"
+      },
+      {
+        "at": 14.45,
+        "start": 42.781,
+        "en": "The node tells the backend whether the Process state is still live.",
+        "zh": "Backend 则向节点确认 Process 的状态 Cell 是否仍可用。"
+      }
+    ]
+  },
+  {
+    "tag": "SSRI",
+    "title": "One contract, two callers",
+    "source": "ssri.rs  /  EmbeddedSsri  /  CKB-VM",
+    "seconds": 24.2,
+    "cues": [
+      {
+        "at": 0,
+        "start": 47.009,
+        "en": "Now, who decides how much to scan?",
+        "zh": "那么，扫描多少由谁决定？"
+      },
+      {
+        "at": 3.7,
+        "start": 49.947,
+        "en": "The Process does.",
+        "zh": "由 Process 决定。"
+      },
+      {
+        "at": 5.6,
+        "start": 51.324,
+        "en": "Both the loop and the worker run its code locally through SSRI.",
+        "zh": "调度器和 Worker 都通过 SSRI 在本地运行同一份合约代码。"
+      },
+      {
+        "at": 10.75,
+        "start": 55.396,
+        "en": "Before the scan, the loop asks for a batch size and a scan order.",
+        "zh": "扫描前，调度器先询问批次大小和扫描顺序。"
+      },
+      {
+        "at": 15.6,
+        "start": 59.488,
+        "en": "The worker feeds in matching cells, one chunk at a time,",
+        "zh": "Worker 再把匹配的 Cell 分组交给合约处理，"
+      },
+      {
+        "at": 20.35,
+        "start": 62.786,
+        "en": "then asks the Process to build a transaction.",
+        "zh": "最后请求 Process 组装一笔交易。"
+      }
+    ]
+  },
+  {
+    "tag": "Submit",
+    "title": "From a proposal to a pending transaction",
+    "source": "assemble.rs  /  submit.rs  /  ckb_rpc.rs",
+    "seconds": 11.85,
+    "cues": [
+      {
+        "at": 0,
+        "start": 66.093,
+        "en": "The worker checks the inputs and adjusts the fee.",
+        "zh": "Worker 核对交易输入，调整手续费。"
+      },
+      {
+        "at": 3.85,
+        "start": 68.848,
+        "en": "It asks the node to test the transaction first.",
+        "zh": "它先请节点预检交易。"
+      },
+      {
+        "at": 7.8,
+        "start": 71.736,
+        "en": "Only if that passes does it send the transaction.",
+        "zh": "只有预检通过，Worker 才会提交交易。"
+      }
+    ]
+  },
+  {
+    "tag": "Feedback",
+    "title": "What counts as confirmation?",
+    "source": "workers.rs  /  digest_loop.rs  /  reconcile_pending",
+    "seconds": 14.55,
+    "cues": [
+      {
+        "at": 0,
+        "start": 75.122,
+        "en": "The worker reports back to the loop.",
+        "zh": "Worker 把处理结果报给调度器。"
+      },
+      {
+        "at": 3.05,
+        "start": 77.265,
+        "en": "Is that it?",
+        "zh": "这样就结束了吗？"
+      },
+      {
+        "at": 4.45,
+        "start": 78.563,
+        "en": "Well, the transaction is still pending.",
+        "zh": "这时交易还在等待确认。"
+      },
+      {
+        "at": 7.1,
+        "start": 80.838,
+        "en": "On later ticks, the loop checks which block included it,",
+        "zh": "后续调度周期里，调度器会核实交易所在的区块，"
+      },
+      {
+        "at": 10.85,
+        "start": 84.059,
+        "en": "and how many confirmations it has.",
+        "zh": "再检查确认数是否足够。"
+      }
+    ]
+  },
+  {
+    "tag": "Request",
+    "title": "Opening a Spore blind box",
+    "source": "TX 1   /   Your wallet  →  CKB",
+    "seconds": 25.02,
+    "cues": [
+      {
+        "start": 86.892,
+        "at": 0,
+        "en": "Opening a Spore blind box takes two transactions.",
+        "zh": "开一个 Spore 盲盒，需要两笔交易。"
+      },
+      {
+        "start": 90.105,
+        "at": 4.13,
+        "en": "You only sign the first.",
+        "zh": "你只需要签第一笔。"
+      },
+      {
+        "start": 92.071,
+        "at": 6.45,
+        "en": "In the app, pick box two and enter your wallet address.",
+        "zh": "选中 2 号盒，填入自己的钱包地址。"
+      },
+      {
+        "start": 95.587,
+        "at": 10.37,
+        "en": "The app uses those details to build your Intention.",
+        "zh": "应用把盒子的 OutPoint 和收件地址写入 Intention。"
+      },
+      {
+        "start": 98.686,
+        "at": 14.02,
+        "en": "Check the price, then sign in your wallet.",
+        "zh": "核对价格，再用钱包签名。"
+      },
+      {
+        "start": 101.345,
+        "at": 17.16,
+        "en": "Your wallet sends the transaction to CKB.",
+        "zh": "钱包将交易广播到 CKB。"
+      },
+      {
+        "start": 104.153,
+        "at": 20.05,
+        "en": "It creates an Intention cell holding six hundred CKB.",
+        "zh": "交易上链后，生成一枚存有 600 CKB 的 Intention Cell。"
+      }
+    ]
+  },
+  {
+    "tag": "Worker",
+    "title": "How the backend handles your Intention",
+    "source": "CID BACKEND   /   Indexer  →  DigestLoop  →  Worker",
+    "seconds": 29.11,
+    "cues": [
+      {
+        "start": 108.158,
+        "at": 0.0,
+        "en": "How does the backend find yours?",
+        "zh": "Backend 怎么找到你的请求？"
+      },
+      {
+        "start": 110.307,
+        "at": 2.64,
+        "en": "It scans the indexer for live Intentions,",
+        "zh": "它通过索引器扫描尚未花费的 Intention，"
+      },
+      {
+        "start": 112.83,
+        "at": 5.51,
+        "en": "and reads the Process ID on each cell.",
+        "zh": "读取每枚 Cell 中的 Process 标识。"
+      },
+      {
+        "start": 115.332,
+        "at": 9.48,
+        "en": "Yours points to the blind box, so the loop sends it to that worker.",
+        "zh": "你的请求指向盲盒 Process，调度器就把它交给盲盒 Worker。"
+      },
+      {
+        "start": 119.089,
+        "at": 12.56,
+        "en": "This Process handles one box at a time.",
+        "zh": "这个 Process 每次处理一个盒子。"
+      },
+      {
+        "start": 121.833,
+        "at": 15.21,
+        "en": "The worker runs the contract locally.",
+        "zh": "Worker 在本地运行合约。"
+      },
+      {
+        "start": 124.132,
+        "at": 18.0,
+        "en": "Is box two still available? Did you pay enough?",
+        "zh": "2 号盒还在吗？付款够吗？"
+      },
+      {
+        "start": 127.299,
+        "at": 22.13,
+        "en": "If so, the contract builds the second transaction.",
+        "zh": "条件满足，合约就组装第二笔交易。"
+      },
+      {
+        "start": 130.5,
+        "at": 25.02,
+        "en": "The worker checks it with the node, then submits it.",
+        "zh": "Worker 请节点预检，通过后再提交。"
+      }
+    ]
+  },
+  {
+    "tag": "Reveal",
+    "title": "The Spore arrives in your wallet",
+    "source": "TX 2   /   CKB settlement  →  Your wallet",
+    "seconds": 20.47,
+    "cues": [
+      {
+        "start": 133.617,
+        "at": 0.0,
+        "en": "When CKB commits it, the treasury gets paid,",
+        "zh": "第二笔交易上链后，金库收到付款，"
+      },
+      {
+        "start": 136.442,
+        "at": 3.26,
+        "en": "and the Process state updates.",
+        "zh": "Process 状态同步更新。"
+      },
+      {
+        "start": 138.349,
+        "at": 5.89,
+        "en": "That same transaction transfers the original Spore to your address.",
+        "zh": "同一笔交易把原有的 Spore 转到你指定的地址。"
+      },
+      {
+        "start": 142.543,
+        "at": 10.99,
+        "en": "Open a wallet that supports Spore.",
+        "zh": "打开支持 Spore 的钱包。"
+      },
+      {
+        "start": 144.772,
+        "at": 13.65,
+        "en": "Once it syncs, there's your collectible.",
+        "zh": "同步后，你就能在钱包里看到这件藏品。"
+      },
+      {
+        "start": 147.294,
+        "at": 17.05,
+        "en": "No second signature. No extra claim.",
+        "zh": "无需再次签名，也不用额外领取。"
+      }
+    ]
+  }
+]
