@@ -1,6 +1,6 @@
 # CKB CID backend server
 
-This daemon is the **sequencer** for [Common Intention Dispatch (CID)](https://github.com/CKBCID/ckb-common-intention-dispatcher)
+This daemon is the **sequencer** for [Common Intention Dispatch (CID)](https://github.com/CKBCID/ckb-common-intention-dispatch)
 on CKB. Users lock assets in Intention cells and choose a settlement
 contract called a **Process**. For each registered Process, the daemon
 finds its Intentions, runs its code locally in CKB-VM, and submits the
@@ -12,7 +12,7 @@ Unmute for English narration. English and Chinese subtitles are visible througho
 
 https://github.com/user-attachments/assets/85edb17a-6357-4416-9649-a08259fb6172
 
-[Follow the code](docs/flow/README.md#follow-the-code) · [Jump to the Spore example](#spore-blind-box)
+[Follow the code](docs/flow/README.md#follow-the-code)
 
 ## Architecture
 
@@ -99,28 +99,6 @@ batch. Each worker keeps its own scan cursor and pending transactions.
 The loop collects worker reports in the current tick. On later ticks,
 it checks the inclusion block and confirmation depth with the CKB node.
 
-### Spore blind box
-
-Opening a box takes two transactions. The buyer signs only the first.
-Watch the 64-second example to see how the Spore reaches the buyer’s wallet.
-
-https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
-
-[Follow the transactions in the code](docs/flow/README.md#the-spore-example)
-
-1. The app records the chosen box and recipient. The wallet broadcasts a
-   transaction to CKB that creates a 600 CKB Intention cell.
-2. The backend finds it through the indexer and routes it to the blind
-   box worker. The Process checks the box and price. After node preflight,
-   the worker submits a transaction that transfers the existing Spore,
-   pays the treasury and renews the Process state.
-
-A Spore-compatible wallet shows the collectible when it syncs with CKB.
-The recipient does not need to sign again or send a claim transaction.
-
-The example illustrates the app’s rules. Its existing three-method contract
-needs an update to the four-method SSRI interface before it can run here.
-
 <details>
 <summary>Payment test and duplicate Intentions</summary>
 
@@ -154,7 +132,7 @@ proposal that spends both members of the same CID lock group.
 Use [stable Rust](rust-toolchain.toml), a CKB node with indexer access, and
 a deployed CID lock and Process. The live Process must implement all four
 SSRI methods above. [Cargo.toml](Cargo.toml) pins the shared crates and
-[interface](https://github.com/CKBCID/ckb-common-intention-dispatcher/blob/9259c677a84ac075392e264b93b6573a180cefcf/docs/ssri-backend-interface.md).
+[interface](https://github.com/CKBCID/ckb-common-intention-dispatch/blob/9259c677a84ac075392e264b93b6573a180cefcf/docs/ssri-backend-interface.md).
 Older deployments that only support `Process.filter`, `batch` and `assemble`
 are incompatible.
 
