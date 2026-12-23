@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="1160" viewBox="0 0 1160 1160" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Arial, sans-serif">
+<title id="title">One round for a registered Process</title>
+<desc id="desc">Read from top to bottom. The sequencer resolves state and code, requests a context and batch plan, scans the indexer, and feeds chunks into Process.handle. Process.assemble can return no transaction. A worker finalizes and checks the transaction before sending it. Later ticks track the result.</desc>
+<defs>
+<marker id="arrow" markerWidth="7" markerHeight="7" refX="6.4" refY="3.5" orient="auto-start-reverse"><path fill="#2b785d" d="M0 0 7 3.5 0 7Z"/></marker>
+<marker id="lime" markerWidth="7" markerHeight="7" refX="6.4" refY="3.5" orient="auto-start-reverse"><path fill="#dcfa91" d="M0 0 7 3.5 0 7Z"/></marker>
+</defs>
+<rect x="0" y="0" width="1160" height="1160" rx="20" fill="#f5f9f6"/>
+<g transform="translate(26 19)"><path fill="#074f37" d="M24 0 47 12 24 24 1 12ZM1 19l23 12 23-12v9L24 40 1 28Z"/><path fill="#92d934" d="M24 8 32 12 24 16 16 12Z"/></g>
+<text x="88" y="53" font-size="34" font-weight="800" fill="#103d31" letter-spacing="-1.1">One round for a registered Process</text>
+<path d="M26 82H1134" stroke="#c5d9d0" stroke-width="1.5" fill="none"/>
+<path d="M798 41H851" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="864" y="47" font-size="18.5" font-weight="650" fill="#103d31">Call</text>
+<path d="M946 41H999" stroke="#2b785d" stroke-width="2.3" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="1012" y="47" font-size="18.5" font-weight="650" fill="#103d31">Result</text>
+<text x="26" y="119" font-size="19.5" font-weight="750" fill="#103d31">Once per tick</text>
+<text x="183" y="119" font-size="18.6" font-weight="400" fill="#274f43">Apply registry updates   →   Read the tip and check pending transactions   →   Refresh code dependencies</text>
+<!-- The outer lanes are the guest VM and CKB services. -->
+<rect x="130" y="148" width="230" height="61" rx="12" fill="#e5f8e3" stroke="#59b774" stroke-width="1.5"/>
+<g transform="translate(149 164) scale(0.93)" color="#13704a" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="22" height="22" rx="3"/><path d="M11 1v4m10-4v4M11 27v4m10-4v4M1 11h4m-4 10h4m22-10h4m-4 10h4M10 16l4 4 8-8"/></g>
+<text x="192" y="186" font-size="21" font-weight="750" fill="#103d31">Process SSRI</text>
+<rect x="493" y="148" width="284" height="61" rx="12" fill="#fff5d9" stroke="#d89b2c" stroke-width="1.5"/>
+<g transform="translate(512 164) scale(0.93)" color="#8b5612" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><g stroke="none" fill="currentColor"><path d="M1 3h7v7H1zM1 13h7v7H1zM1 23h7v7H1zM12 4h19v5H12zM12 14h15v5H12zM12 24h10v5H12z"/></g></g>
+<text x="554" y="186" font-size="21" font-weight="750" fill="#103d31">Sequencer + worker</text>
+<rect x="906" y="148" width="238" height="61" rx="12" fill="#103d31"/>
+<g transform="translate(919 164) scale(0.93)" color="#c8e4d7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="16" cy="6" r="4.5"/><circle cx="6" cy="25" r="4.5"/><circle cx="26" cy="25" r="4.5"/><path d="M14 10 8 21m10-11 6 11M11 25h10"/></g>
+<text x="957" y="186" font-size="18.4" font-weight="700" fill="#fff">Indexer + node RPC</text>
+<rect x="15" y="225" width="1130" height="188" rx="12" fill="#fff"/>
+<rect x="15" y="422" width="1130" height="170" rx="12" fill="#eaf3ed"/>
+<rect x="15" y="601" width="1130" height="230" rx="12" fill="#fff"/>
+<rect x="15" y="840" width="1130" height="211" rx="12" fill="#eaf3ed"/>
+<path d="M245 209V1040" stroke="#9bbdab" stroke-width="2" fill="none" stroke-dasharray="5 6"/>
+<path d="M635 209V1040" stroke="#9bbdab" stroke-width="2" fill="none" stroke-dasharray="5 6"/>
+<path d="M1025 209V1040" stroke="#9bbdab" stroke-width="2" fill="none" stroke-dasharray="5 6"/>
+<!-- Resolution precedes both SSRI planning calls. -->
+<circle cx="47" cy="259" r="20" fill="#104935"/>
+<text x="47" y="266" font-size="20" font-weight="750" fill="#fff" text-anchor="middle">1</text>
+<text x="27" y="311" font-size="19.5" font-weight="740" fill="#103d31">Resolve</text>
+<text x="27" y="336" font-size="19.5" font-weight="740" fill="#103d31">and plan</text>
+<path d="M635 265H1025" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="830" y="255" font-size="18.7" font-weight="620" fill="#103d31" text-anchor="middle">Find state and code by Type ID</text>
+<path d="M1025 310H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="830" y="300" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Live state and Process binary</text>
+<path d="M635 355H245" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="440" y="345" font-size="18.5" font-weight="620" fill="#103d31" text-anchor="middle" font-family="Menlo, Consolas, monospace">new_context() then batch()</text>
+<path d="M245 399H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="440" y="389" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Initial context and batch plan</text>
+<text x="272" y="263" font-size="18.3" font-weight="650" fill="#103d31">Check state lock and CID binding.</text>
+<text x="272" y="289" font-size="18.3" font-weight="450" fill="#274f43">Skip an unusable Process.</text>
+<text x="661" y="356" font-size="18.3" font-weight="650" fill="#103d31">The plan sets scan order,</text>
+<text x="661" y="382" font-size="18.3" font-weight="450" fill="#274f43">max_intentions and handle_size.</text>
+<!-- A scan always moves the cursor before worker dispatch. -->
+<circle cx="47" cy="456" r="20" fill="#104935"/>
+<text x="47" y="463" font-size="20" font-weight="750" fill="#fff" text-anchor="middle">2</text>
+<text x="27" y="508" font-size="19.5" font-weight="740" fill="#103d31">Scan and</text>
+<text x="27" y="533" font-size="19.5" font-weight="740" fill="#103d31">route</text>
+<path d="M635 463H1025" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="830" y="453" font-size="18.5" font-weight="620" fill="#103d31" text-anchor="middle">get_cells by cursor and order</text>
+<path d="M1025 509H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="830" y="499" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Live cells and block heights</text>
+<text x="272" y="463" font-size="18.3" font-weight="650" fill="#103d31">Match the Process type hash.</text>
+<text x="272" y="489" font-size="18.3" font-weight="450" fill="#274f43">Advance the cursor and skip</text>
+<text x="272" y="515" font-size="18.3" font-weight="450" fill="#274f43">inputs already in flight.</text>
+<rect x="278" y="538" width="722" height="41" rx="9" fill="#d6eadd"/>
+<text x="639" y="565" font-size="18.4" font-weight="650" fill="#103d31" text-anchor="middle">End the round if no cells qualify or the state is in use.</text>
+<!-- Each successful call replaces the opaque context. -->
+<circle cx="47" cy="636" r="20" fill="#104935"/>
+<text x="47" y="643" font-size="20" font-weight="750" fill="#fff" text-anchor="middle">3</text>
+<text x="27" y="688" font-size="19.5" font-weight="740" fill="#103d31">Handle and</text>
+<text x="27" y="713" font-size="19.5" font-weight="740" fill="#103d31">assemble</text>
+<path d="M635 646H245" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="440" y="636" font-size="18.7" font-weight="620" fill="#103d31" text-anchor="middle" font-family="Menlo, Consolas, monospace">handle(context, chunk)</text>
+<path d="M245 689H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="440" y="679" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Updated context</text>
+<text x="661" y="638" font-size="18.3" font-weight="650" fill="#103d31">Repeat for each chunk.</text>
+<text x="661" y="664" font-size="18.3" font-weight="450" fill="#274f43">On failure, keep the last context.</text>
+<text x="661" y="690" font-size="18.3" font-weight="450" fill="#274f43">If no call succeeds, stop.</text>
+<path d="M270 717H1001" stroke="#d7e5dc" stroke-width="1.5" fill="none"/>
+<path d="M635 763H245" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="440" y="753" font-size="18.7" font-weight="620" fill="#103d31" text-anchor="middle" font-family="Menlo, Consolas, monospace">assemble(context)</text>
+<path d="M245 810H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="440" y="800" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Transaction or None</text>
+<text x="661" y="756" font-size="18.1" font-weight="650" fill="#103d31">Assembly can query live cells</text>
+<text x="661" y="782" font-size="18.1" font-weight="450" fill="#274f43">through the RPC host.</text>
+<text x="661" y="808" font-size="18.1" font-weight="450" fill="#274f43">None ends the round here.</text>
+<!-- Preflight and submit -->
+<circle cx="47" cy="873" r="20" fill="#104935"/>
+<text x="47" y="880" font-size="20" font-weight="750" fill="#fff" text-anchor="middle">4</text>
+<text x="27" y="925" font-size="19.5" font-weight="740" fill="#103d31">Check and</text>
+<text x="27" y="950" font-size="19.5" font-weight="740" fill="#103d31">submit</text>
+<rect x="269" y="858" width="735" height="42" rx="9" fill="#fff5d9" stroke="#e7bf66" stroke-width="1.2"/>
+<text x="636" y="885" font-size="18.5" font-weight="640" fill="#103d31" text-anchor="middle">Add cell and header deps   →   Validate inputs and outputs   →   Adjust fee</text>
+<path d="M635 940H1025" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="830" y="930" font-size="18.4" font-weight="620" fill="#103d31" text-anchor="middle" font-family="Menlo, Consolas, monospace">test_tx_pool_accept</text>
+<path d="M635 982H1025" stroke="#2b785d" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+<text x="830" y="972" font-size="18.4" font-weight="620" fill="#103d31" text-anchor="middle" font-family="Menlo, Consolas, monospace">send_transaction</text>
+<path d="M1025 1026H635" stroke="#44715f" stroke-width="2.1" fill="none" marker-end="url(#arrow)" stroke-dasharray="7 5"/>
+<text x="830" y="1016" font-size="18.3" font-weight="500" fill="#274f43" text-anchor="middle">Transaction hash on success</text>
+<text x="272" y="940" font-size="18.3" font-weight="650" fill="#103d31">Send only after preflight passes.</text>
+<text x="272" y="966" font-size="18.3" font-weight="450" fill="#274f43">If the send result is unclear,</text>
+<text x="272" y="992" font-size="18.3" font-weight="450" fill="#274f43">track the local transaction hash.</text>
+<rect x="0" y="1067" width="1160" height="93" rx="18" fill="#103d31"/>
+<text x="27" y="1104" font-size="22" font-weight="750" fill="#fff">Later ticks</text>
+<text x="177" y="1104" font-size="19.5" font-weight="500" fill="#e0f0e7">Check transaction status, the canonical block hash and confirmation depth.</text>
+<text x="177" y="1135" font-size="19.5" font-weight="500" fill="#e0f0e7">A dropped transaction releases its inputs. Unspent cells can appear on a later scan.</text>
+</svg>

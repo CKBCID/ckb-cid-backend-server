@@ -1,0 +1,195 @@
+1
+00:00:00,000 --> 00:00:04,733
+How can one backend serve apps with completely different rules?
+
+2
+00:00:04,733 --> 00:00:08,467
+In the CID backend, the daemon connects to CKB.
+
+3
+00:00:08,467 --> 00:00:10,467
+The core coordinates the work.
+
+4
+00:00:10,467 --> 00:00:15,467
+And each app supplies its own rules in a contract called a Process.
+
+5
+00:00:15,467 --> 00:00:19,600
+The daemon reads the registry and starts one worker for each Process.
+
+6
+00:00:19,600 --> 00:00:23,100
+A scheduler called the digest loop hands out batches.
+
+7
+00:00:23,100 --> 00:00:26,733
+While one worker is busy, the loop can send work to another.
+
+8
+00:00:26,733 --> 00:00:30,400
+Each worker remembers where its last scan left off.
+
+9
+00:00:30,400 --> 00:00:33,000
+So where does that work come from?
+
+10
+00:00:33,000 --> 00:00:36,800
+Users put requests on CKB as Intention cells.
+
+11
+00:00:36,800 --> 00:00:39,500
+The scanner finds those cells through the indexer,
+
+12
+00:00:39,500 --> 00:00:42,767
+and matches each one to the Process the user chose.
+
+13
+00:00:42,767 --> 00:00:47,000
+The node tells the backend whether the Process state is still live.
+
+14
+00:00:47,000 --> 00:00:49,933
+Now, who decides how much to scan?
+
+15
+00:00:49,933 --> 00:00:51,333
+The Process does.
+
+16
+00:00:51,333 --> 00:00:55,400
+Both the loop and the worker run its code locally through SSRI.
+
+17
+00:00:55,400 --> 00:00:59,500
+Before the scan, the loop asks for a batch size and a scan order.
+
+18
+00:00:59,500 --> 00:01:02,800
+The worker feeds in matching cells, one chunk at a time,
+
+19
+00:01:02,800 --> 00:01:06,100
+then asks the Process to build a transaction.
+
+20
+00:01:06,100 --> 00:01:08,833
+The worker checks the inputs and adjusts the fee.
+
+21
+00:01:08,833 --> 00:01:11,733
+It asks the node to test the transaction first.
+
+22
+00:01:11,733 --> 00:01:15,133
+Only if that passes does it send the transaction.
+
+23
+00:01:15,133 --> 00:01:17,267
+The worker reports back to the loop.
+
+24
+00:01:17,267 --> 00:01:18,567
+Is that it?
+
+25
+00:01:18,567 --> 00:01:20,833
+Well, the transaction is still pending.
+
+26
+00:01:20,833 --> 00:01:24,067
+On later ticks, the loop checks which block included it,
+
+27
+00:01:24,067 --> 00:01:26,900
+and how many confirmations it has.
+
+28
+00:01:26,900 --> 00:01:30,100
+Opening a Spore blind box takes two transactions.
+
+29
+00:01:30,100 --> 00:01:32,067
+You only sign the first.
+
+30
+00:01:32,067 --> 00:01:35,600
+In the app, pick box two and enter your wallet address.
+
+31
+00:01:35,600 --> 00:01:38,700
+The app uses those details to build your Intention.
+
+32
+00:01:38,700 --> 00:01:41,333
+Check the price, then sign in your wallet.
+
+33
+00:01:41,333 --> 00:01:44,167
+Your wallet sends the transaction to CKB.
+
+34
+00:01:44,167 --> 00:01:48,167
+It creates an Intention cell holding six hundred CKB.
+
+35
+00:01:48,167 --> 00:01:50,300
+How does the backend find yours?
+
+36
+00:01:50,300 --> 00:01:52,833
+It scans the indexer for live Intentions,
+
+37
+00:01:52,833 --> 00:01:55,333
+and reads the Process ID on each cell.
+
+38
+00:01:55,333 --> 00:01:59,100
+Yours points to the blind box, so the loop sends it to that worker.
+
+39
+00:01:59,100 --> 00:02:01,833
+This Process handles one box at a time.
+
+40
+00:02:01,833 --> 00:02:04,133
+The worker runs the contract locally.
+
+41
+00:02:04,133 --> 00:02:07,300
+Is box two still available? Did you pay enough?
+
+42
+00:02:07,300 --> 00:02:10,500
+If so, the contract builds the second transaction.
+
+43
+00:02:10,500 --> 00:02:13,633
+The worker checks it with the node, then submits it.
+
+44
+00:02:13,633 --> 00:02:16,433
+When CKB commits it, the treasury gets paid,
+
+45
+00:02:16,433 --> 00:02:18,333
+and the Process state updates.
+
+46
+00:02:18,333 --> 00:02:22,533
+That same transaction transfers the original Spore to your address.
+
+47
+00:02:22,533 --> 00:02:24,767
+Open a wallet that supports Spore.
+
+48
+00:02:24,767 --> 00:02:27,300
+Once it syncs, there's your collectible.
+
+49
+00:02:27,300 --> 00:02:31,200
+No second signature. No extra claim.

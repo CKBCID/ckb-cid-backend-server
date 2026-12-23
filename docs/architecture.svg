@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 340" width="1040" height="340" role="img" aria-labelledby="title desc">
+  <title id="title">CID backend components and CKB services</title>
+  <desc id="desc">The persistent registry supplies Process registrations to the digest loop. It scans the CKB indexer and schedules workers. Workers run Process code in an embedded CKB-VM and use node RPC to dry-run and submit transactions.</desc>
+  <defs>
+    <marker id="orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#c4540b"/>
+    </marker>
+    <marker id="ink" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse">
+      <path d="M0 0 8 4 0 8Z" fill="#263349"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="340" rx="12" fill="#fff"/>
+  <g fill="none" stroke-width="2" stroke-dasharray="8 6">
+    <rect x="18" y="18" width="522" height="304" rx="12" stroke="#2164b5"/>
+    <rect x="754" y="18" width="268" height="304" rx="12" stroke="#ac377d"/>
+  </g>
+  <g fill="#f8fbff" stroke="#263349" stroke-width="1.8">
+    <rect x="40" y="74" width="212" height="82" rx="6"/>
+    <rect x="40" y="218" width="212" height="82" rx="6"/>
+    <rect x="306" y="74" width="212" height="82" rx="6"/>
+    <rect x="306" y="218" width="212" height="82" rx="6"/>
+    <rect x="776" y="74" width="224" height="82" rx="6" fill="#fff9fc"/>
+    <rect x="776" y="218" width="224" height="82" rx="6" fill="#fff9fc"/>
+  </g>
+  <g stroke="#263349" stroke-width="2" marker-end="url(#ink)">
+    <path d="M253 115H303"/>
+    <path d="M412 157V215"/>
+    <path d="M255 259H303" marker-start="url(#ink)"/>
+  </g>
+  <g stroke="#c4540b" stroke-width="2.5" marker-end="url(#orange)">
+    <path d="M519 115H773"/>
+    <path d="M519 259H773"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle" fill="#172438">
+    <g font-size="22" font-weight="bold">
+      <text x="279" y="54" fill="#175aa8">CID backend</text>
+      <text x="888" y="54" fill="#a02a70">CKB services</text>
+      <text x="146" y="109">Process registry</text>
+      <text x="146" y="253">Embedded SSRI</text>
+      <text x="412" y="109">Digest loop</text>
+      <text x="412" y="253">Process workers</text>
+      <text x="888" y="109">Indexer</text>
+      <text x="888" y="253">CKB node</text>
+    </g>
+    <g font-size="18" fill="#384862">
+      <text x="146" y="137">HTTP API · JSON file</text>
+      <text x="146" y="281">Process in CKB-VM</text>
+      <text x="412" y="137">Plan and scan</text>
+      <text x="412" y="281">Assemble and check</text>
+      <text x="888" y="137">Live cells and heights</text>
+      <text x="888" y="281">Validation and status</text>
+    </g>
+    <g fill="#ad4606" font-size="19" font-weight="bold">
+      <text x="647" y="101">Find Intentions</text>
+      <text x="647" y="245">Dry-run and submit</text>
+    </g>
+  </g>
+</svg>
