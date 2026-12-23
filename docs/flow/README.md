@@ -1,12 +1,12 @@
 # How the CID backend modules work together
 
-[Watch the animation](backend-flow.mp4?raw=true) · [English SRT](backend-flow.en.srt) · [中文字幕](backend-flow.zh.srt) · [Architecture diagram](../../README.md#architecture)
+[Download MP4](backend-flow.mp4?raw=true) · [English SRT](backend-flow.en.srt) · [中文字幕](backend-flow.zh.srt) · [Architecture diagram](../../README.md#architecture)
 
 How can one backend serve apps with different rules? The daemon connects to
 CKB. The core schedules batches and tracks transactions. Each app supplies
 a Process contract that decides how to handle its Intentions.
 
-[![DigestLoop dispatches two batches while independent Process workers track their own cursors.](preview.gif)](backend-flow.mp4?raw=true)
+https://github.com/user-attachments/assets/85edb17a-6357-4416-9649-a08259fb6172
 
 The first six chapters explain how the modules cooperate. The last three
 apply those roles to a Spore blind box. The video runs for 2 minutes and
@@ -38,7 +38,9 @@ of 24 confirmations. The commit block counts as confirmation one.
 
 ## The Spore example
 
-[Watch the last three chapters on their own](spore-blind-box.mp4?raw=true) (64 sec).
+Watch the last three chapters on their own (64 sec) or [download the clip](spore-blind-box.mp4?raw=true).
+
+https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
 
 **Two transactions, one signature from the buyer.** Follow the gold cell
 and the same abbreviated recipient address from the wallet to CKB and back.

@@ -6,11 +6,13 @@ contract called a **Process**. For each registered Process, the daemon
 finds its Intentions, runs its code locally in CKB-VM, and submits the
 resulting transactions without holding a signing key.
 
-[**Watch the backend walkthrough**](docs/flow/backend-flow.mp4?raw=true) · 2 min 31 sec · English narration with English and Chinese subtitles
+**How the backend modules work together** · 2 min 31 sec
 
-[![DigestLoop dispatches batches to two Process workers. Open the full video.](docs/flow/preview.gif)](docs/flow/backend-flow.mp4?raw=true)
+Unmute for English narration. English and Chinese subtitles are visible throughout.
 
-[Follow the nine chapters in the code](docs/flow/README.md#follow-the-code) · [Watch just the Spore blind box example](docs/flow/spore-blind-box.mp4?raw=true) (64 sec)
+https://github.com/user-attachments/assets/85edb17a-6357-4416-9649-a08259fb6172
+
+[Follow the code](docs/flow/README.md#follow-the-code) · [Jump to the Spore example](#spore-blind-box) · [Download MP4](docs/flow/backend-flow.mp4?raw=true)
 
 ## Architecture
 
@@ -99,9 +101,12 @@ it checks the inclusion block and confirmation depth with the CKB node.
 
 ### Spore blind box
 
-[Watch the Spore example](docs/flow/spore-blind-box.mp4?raw=true) (64 sec) · [Follow the transactions in the code](docs/flow/README.md#the-spore-example)
-
 Opening a box takes two transactions. The buyer signs only the first.
+Watch the 64-second example to see how the Spore reaches the buyer’s wallet.
+
+https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
+
+[Follow the transactions in the code](docs/flow/README.md#the-spore-example) · [Download MP4](docs/flow/spore-blind-box.mp4?raw=true)
 
 1. The app records the chosen box and recipient. The wallet broadcasts a
    transaction to CKB that creates a 600 CKB Intention cell.
