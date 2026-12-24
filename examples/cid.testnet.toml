@@ -1,4 +1,4 @@
-# Public CKB testnet config for CID / Process example v0.1.4.
+# Public CKB testnet CID v0.1.5 configuration.
 # Register an existing Process state via POST /v1/processes (see docs/runbook.md).
 
 [network]
@@ -9,7 +9,9 @@ validate_genesis = true
 [rpc]
 url = "https://testnet.ckb.dev/"
 
-# Official Pudge xUDT (data1), Nervos RFC 0052.
+# Official Pudge xUDT code Cell. Both Data1 and Type use this dep.
+# The CID v0.1.5 migration retained the original TYPE_ID.
+# Register the four-market State with the TYPE_ID args shown in README.md.
 [[cell_deps]]
 tx_hash = "0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f"
 index = 0

@@ -143,8 +143,8 @@ cp examples/cid.network.toml.example cid.toml
 
 Replace the placeholders in [the template](examples/cid.network.toml.example)
 with values for your network. The [testnet example](examples/cid.testnet.toml)
-contains historical v0.1.4 settings. Verify the live binaries before using
-those settings with this branch.
+uses the public CID TYPE_ID. Verify its live code and the registered
+Process before starting the daemon.
 
 | TOML section | What to supply |
 | --- | --- |
@@ -155,6 +155,35 @@ those settings with this branch.
 | `[registry]` | Choose a writable `path` for this network. Defaults to `data/process-registry.json` with a limit of 64 entries. |
 | `[loop]` | Set positive values for `poll_interval_secs` and `confirmation_depth`. The template uses 5 seconds and 24 confirmations. |
 | `[observe]` | Set `api_bind` for registration and optionally `health_bind` for monitoring. |
+
+### Orderbook testnet assets
+
+DOSOPEOPLE, STT, BTTT and ABC use the same xUDT code Cell as the Data1
+deployment. Keep the `[[cell_deps]]` entry in the testnet example for output
+0 of `0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f`.
+Their scripts reference the code by TYPE_ID
+`0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`.
+The [CID v0.1.5](https://testnet.explorer.nervos.org/transaction/0xaf8b5f1097dcbd4686156ffad14f68827d2423e1c8d187ba193627141aab98fb)
+and [Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
+migrations preserved their code TYPE_IDs. The existing testnet CID binding
+still applies. For the [four-market State](https://testnet.explorer.nervos.org/transaction/0x3666ac9581e62687fbd5e69bfcc7baa7b46d379d1b98036a5c99b39c3bf58492),
+the registration body takes the two TYPE_ID argument values below.
+
+```json
+{
+  "identity_type_id_args": "0x979a69d6528b0825c792308096a34b1b98aac2bb2281663f14efa947178dae32",
+  "code_type_id_args": "0xfc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5"
+}
+```
+
+The resulting State script hash is `0xaa550aa78a4fc20d91beccf43069edbe0cd487188996e6c9c224fc7798796c16`.
+
+The backend passes the 8-decimal amounts as raw integers. Exact refund
+assembly retains the entire type script, data and capacity. The current
+handle/assemble worker leaves skipped orders live. A user can reclaim
+a timed-out order with the matching live State Cell as a dependency.
+
+### Registry access
 
 **Keep the registry API on loopback.** It has no authentication. Anyone
 who can reach it can register or disable Processes. Public binding requires

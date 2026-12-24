@@ -469,7 +469,15 @@ fn refund_output(intent: &ScannedIntention) -> Result<(CellOutput, Vec<u8>), Ass
     if let Some(ts) = &intent.type_script {
         let code: [u8; 32] = ts.code_hash().unpack();
         let ht: u8 = ts.hash_type().into();
-        if !cid_protocol::is_standard_xudt(&code, ht) {
+        // The pinned cid-protocol revision predates the testnet xUDT TYPE_ID.
+        // Drop this extra branch when the workspace pin includes that identity.
+        let testnet_xudt = ht == cid_protocol::SCRIPT_HASH_TYPE_TYPE
+            && code
+                == ckb_types::h256!(
+                    "0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb"
+                )
+                .0;
+        if !testnet_xudt && !cid_protocol::is_standard_xudt(&code, ht) {
             return Err(AssembleError::RefundUnbuildable(
                 "non-standard type script; cannot exact-refund".into(),
             ));
@@ -582,6 +590,103 @@ mod tests {
             skeleton.tx.outputs_data().get(0).unwrap().raw_data(),
             intent.data
         );
+    }
+
+    #[test]
+    fn refund_preserves_testnet_xudt_scripts_amounts_and_extensions() {
+        use ckb_types::h256;
+        let tokens = [
+            // DOSOPEOPLE
+            (
+                h256!("0xbf906d29291d84b5f274a4388e19ef1875dfcdc7179f4a6e6992732f28cdf3dc"),
+                h256!("0xc4949ac9b3b322e1b35e87848e8013f69818d7a487bf0e135fc8cb94ba01d9d4"),
+            ),
+            // STT
+            (
+                h256!("0xa64698de85da2d94cad8853f32e085a53f6bb8e30d1da91ffb9f6d052f132585"),
+                h256!("0xd7532c00fd0928bd9c9132e16d827de036d38148319bc2bf47447eb70d39037f"),
+            ),
+            // BTTT
+            (
+                h256!("0x7f4417b26f803ed049dc1d8cff0d244bad45852fc20ce9282317461f7adcf68d"),
+                h256!("0x4836629b460364887cfe2286e8b02b4a8c7f4ad8e5643faea9de89f49449cb6c"),
+            ),
+            // ABC
+            (
+                h256!("0xc8dad273c2551fcabe9a9a2840daa7a2d858b7b591f1a666596a8e2571da0d7a"),
+                h256!("0xc6c701cc09545cff87294c900f8a8d5e5ca02ab4ab6fa407c3338042df03ec0a"),
+            ),
+        ];
+        let intents: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, (args, expected))| {
+                let mut intent = intention(i as u8, [2; 32], 600_0000_0000);
+                let script = Script::new_builder()
+                    .code_hash(
+                        h256!("0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb")
+                            .pack(),
+                    )
+                    .hash_type(ScriptHashType::Type.into())
+                    .args(args.0.to_vec().pack())
+                    .build();
+                assert_eq!(script.calc_script_hash(), expected.pack());
+                intent.type_script = Some(script);
+                let amount = 123_456_789u128 + i as u128;
+                intent.data = [amount.to_le_bytes().as_slice(), &[0xab, 0xcd]].concat();
+                intent
+            })
+            .collect();
+        let dep = CellDep::new_builder()
+            .out_point(
+                OutPoint::new_builder()
+                    .tx_hash(
+                        h256!("0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f")
+                            .pack(),
+                    )
+                    .build(),
+            )
+            .build();
+        let tx = assemble_digest_incompatible(&intents, std::slice::from_ref(&dep))
+            .unwrap()
+            .tx;
+        assert_eq!(tx.cell_deps().get(0), Some(dep));
+        for (i, intent) in intents.iter().enumerate() {
+            let output = tx.outputs().get(i).unwrap();
+            assert_eq!(
+                output.lock(),
+                protocol_script_to_packed(&intent.args.entry.user_lock)
+            );
+            assert_eq!(output.type_().to_opt(), intent.type_script);
+            assert_eq!(output.capacity(), intent.capacity.pack());
+            assert_eq!(tx.outputs_data().get(i).unwrap().raw_data(), intent.data);
+        }
+    }
+
+    #[test]
+    fn refund_rejects_wrong_xudt_deployment_or_hash_type() {
+        let testnet =
+            ckb_types::h256!("0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb")
+                .0;
+        for (code, hash_type) in [
+            (testnet, ScriptHashType::Data1),
+            (cid_protocol::XUDT_CODE_HASH, ScriptHashType::Type),
+            ([0u8; 32], ScriptHashType::Type),
+        ] {
+            let mut intent = intention(1, [2; 32], 600_0000_0000);
+            intent.type_script = Some(
+                Script::new_builder()
+                    .code_hash(code.pack())
+                    .hash_type(hash_type.into())
+                    .args([1u8; 32].to_vec().pack())
+                    .build(),
+            );
+            intent.data = 1u128.to_le_bytes().to_vec();
+            assert!(matches!(
+                refund_output(&intent),
+                Err(AssembleError::RefundUnbuildable(_))
+            ));
+        }
     }
 
     #[test]

@@ -3,7 +3,11 @@
 Keyless digest daemon for CKB Common Intention Dispatcher after the
 Process-as-lock / full-tx SSRI cutover.
 
-## What the daemon does
+For the current handle/assemble worker and testnet Orderbook deployment,
+see the [backend README](../README.md#orderbook-testnet-assets). The legacy
+filter-based refund workflow below does not run in the current daemon.
+
+## Historical filter-based worker
 
 1. Scan by the CID code Type ID and route with the shared Intention ownership helpers.
 2. Resolve the live registered Process state and validate its `ProcessLockArgs` and CID binding. Run `Process.filter` before selecting a batch. Reason 0 advances to assembly and reason 1 is logged with the cell left live. Only reasons 4–7 authorize automatic refunds. Reserved reasons 2 and 3, unknown codes, malformed responses, and count mismatches defer the whole Process bucket.
@@ -15,15 +19,19 @@ Refunds require an exact node reread of the Intention, including its output and 
 
 No private keys, no signing, no `.env`, no contract `deployment/` writes.
 
-## Creating v0.1.4 Intentions
+## Creating Intentions
 
 - CKB Intentions have empty data, no type script and capacity of at least
   occupied capacity plus one shannon.
-- xUDT Intentions use the official xUDT code data hash with `hash_type=data1`.
-  The first 16 data bytes encode a nonzero little-endian `u128` amount. The
-  SDK emits exactly those 16 bytes. A Pudge Type reference resolves by the
-  dep's type script hash and fails CID's fixed Data1 identity check even when
-  the deployed code bytes are identical.
+- xUDT Intentions use the official code data hash with `hash_type=data1`,
+  or the testnet code TYPE_ID `0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`
+  with `hash_type=type`. The first 16 data bytes encode a nonzero little-endian
+  `u128` amount. Refund assembly preserves the full type script, raw amount
+  and any trailing data. The Process determines token precision.
+- For DOSOPEOPLE, STT, BTTT and ABC, use CID v0.1.5 and Orderbook v0.1.1.
+  Both retain their original code TYPE_IDs. Use the [new State registration](../README.md#orderbook-testnet-assets)
+  and keep the xUDT code dependency from
+  [the testnet example](../examples/cid.testnet.toml) in `[[cell_deps]]`.
 - CID args contain a Process Type Hash and a decodable versioned entry. The
   embedded User Lock accepts `data`, `type` and `data1`. A Process defines the
   meaning of its payload. The offline CLI creates CKB Intentions.
@@ -32,7 +40,7 @@ The CID lock first checks the input when it is spent. An unsupported asset can
 therefore be created by a raw transaction and still fail every spend path in
 v0.1.4. A Process filter refund verdict leaves the CID lock validation in force.
 
-For construction failures, inspect `refund.path` with `path=unbuildable`, which
+For historical filter-based worker logs, inspect `refund.path` with `path=unbuildable`, which
 includes the Intention outpoint and error. Each Process worker tracks up to
 256 outpoints in a five-minute in-memory window. A tracked outpoint logs WARN
 on its first failure in the window and when the reason changes. Repeats and
@@ -70,7 +78,7 @@ Bind: `observe.api_bind` / `CID_API_BIND`.
 | `POST`/`PUT` | `/v1/processes` | JSON registration |
 | `DELETE` | `/v1/processes/0x<identity_type_hash>` | — |
 
-### Testnet v0.1.4
+### Historical testnet v0.1.4 (superseded)
 
 The contract pin is `b2d01e0a5a9760c8ee627633365aa98dd7a99859`. These are the code cells from the contracts repository's `deployment/testnet` records. The daemon resolves their current outpoints by Type ID.
 
