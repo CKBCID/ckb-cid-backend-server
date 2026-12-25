@@ -10,6 +10,10 @@ validate_genesis = true
 url = "https://testnet.ckb.dev/"
 
 # Official Pudge xUDT code Cell. Both Data1 and Type use this dep.
+# TYPE_ID args: 0x44ec8b96663e06cc94c8c468a4d46d7d9af69eaf418f6390c9f11bb763dda0ae
+# TYPE_ID hash: 0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb
+# This outpoint is static. After an xUDT code migration, look up the live cell
+# whose type script is that TYPE_ID and replace tx_hash/index. Keep dep_type=code.
 # The CID v0.1.5 migration retained the original TYPE_ID.
 # Register the four-market State with the TYPE_ID args shown in README.md.
 [[cell_deps]]

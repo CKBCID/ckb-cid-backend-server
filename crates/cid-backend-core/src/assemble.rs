@@ -646,11 +646,16 @@ mod tests {
                     )
                     .build(),
             )
+            .dep_type(ckb_types::core::DepType::Code.into())
             .build();
         let tx = assemble_digest_incompatible(&intents, std::slice::from_ref(&dep))
             .unwrap()
             .tx;
-        assert_eq!(tx.cell_deps().get(0), Some(dep));
+        assert_eq!(tx.cell_deps().get(0), Some(dep.clone()));
+        assert_eq!(
+            tx.cell_deps().get(0).unwrap().dep_type(),
+            ckb_types::core::DepType::Code.into()
+        );
         for (i, intent) in intents.iter().enumerate() {
             let output = tx.outputs().get(i).unwrap();
             assert_eq!(
@@ -661,6 +666,106 @@ mod tests {
             assert_eq!(output.capacity(), intent.capacity.pack());
             assert_eq!(tx.outputs_data().get(i).unwrap().raw_data(), intent.data);
         }
+    }
+
+    fn testnet_xudt_script() -> Script {
+        Script::new_builder()
+            .code_hash(
+                ckb_types::h256!(
+                    "0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb"
+                )
+                .pack(),
+            )
+            .hash_type(ScriptHashType::Type.into())
+            .args(
+                ckb_types::h256!(
+                    "0xbf906d29291d84b5f274a4388e19ef1875dfcdc7179f4a6e6992732f28cdf3dc"
+                )
+                .0
+                .to_vec()
+                .pack(),
+            )
+            .build()
+    }
+
+    #[test]
+    fn refund_rejects_testnet_xudt_zero_amount() {
+        let mut intent = intention(1, [2; 32], 600_0000_0000);
+        intent.type_script = Some(testnet_xudt_script());
+        intent.data = 0u128.to_le_bytes().to_vec();
+        assert!(matches!(
+            refund_output(&intent),
+            Err(AssembleError::RefundUnbuildable(message))
+                if message.contains("nonzero 16-byte amount")
+        ));
+        intent.data = [0u128.to_le_bytes().as_slice(), &[0xab, 0xcd]].concat();
+        assert!(matches!(
+            assemble_digest_incompatible(&[intent], &[]),
+            Err(AssembleError::RefundUnbuildable(message))
+                if message.contains("nonzero 16-byte amount")
+        ));
+    }
+
+    #[test]
+    fn refund_rejects_testnet_xudt_short_data() {
+        for data in [vec![], vec![1], vec![0xff; 15]] {
+            let mut intent = intention(1, [2; 32], 600_0000_0000);
+            intent.type_script = Some(testnet_xudt_script());
+            intent.data = data;
+            assert!(matches!(
+                refund_output(&intent),
+                Err(AssembleError::RefundUnbuildable(message))
+                    if message.contains("nonzero 16-byte amount")
+            ));
+        }
+    }
+
+    #[test]
+    fn refund_preserves_mixed_ckb_and_testnet_xudt_batch() {
+        let ckb = intention(1, [2; 32], 600_0000_0000);
+        let mut xudt = intention(2, [2; 32], 600_0000_0000);
+        xudt.type_script = Some(testnet_xudt_script());
+        xudt.data = [42u128.to_le_bytes().as_slice(), &[0x11, 0x22]].concat();
+        let dep = CellDep::new_builder()
+            .out_point(
+                OutPoint::new_builder()
+                    .tx_hash(
+                        ckb_types::h256!(
+                            "0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f"
+                        )
+                        .pack(),
+                    )
+                    .build(),
+            )
+            .dep_type(ckb_types::core::DepType::Code.into())
+            .build();
+        let tx =
+            assemble_digest_incompatible(&[ckb.clone(), xudt.clone()], std::slice::from_ref(&dep))
+                .unwrap()
+                .tx;
+        assert_eq!(tx.cell_deps().get(0), Some(dep));
+        assert_eq!(
+            tx.cell_deps().get(0).unwrap().dep_type(),
+            ckb_types::core::DepType::Code.into()
+        );
+
+        let ckb_out = tx.outputs().get(0).unwrap();
+        assert_eq!(
+            ckb_out.lock(),
+            protocol_script_to_packed(&ckb.args.entry.user_lock)
+        );
+        assert!(ckb_out.type_().to_opt().is_none());
+        assert_eq!(ckb_out.capacity(), ckb.capacity.pack());
+        assert!(tx.outputs_data().get(0).unwrap().raw_data().is_empty());
+
+        let xudt_out = tx.outputs().get(1).unwrap();
+        assert_eq!(
+            xudt_out.lock(),
+            protocol_script_to_packed(&xudt.args.entry.user_lock)
+        );
+        assert_eq!(xudt_out.type_().to_opt(), xudt.type_script);
+        assert_eq!(xudt_out.capacity(), xudt.capacity.pack());
+        assert_eq!(tx.outputs_data().get(1).unwrap().raw_data(), xudt.data);
     }
 
     #[test]

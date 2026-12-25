@@ -161,8 +161,11 @@ Process before starting the daemon.
 DOSOPEOPLE, STT, BTTT and ABC use the same xUDT code Cell as the Data1
 deployment. Keep the `[[cell_deps]]` entry in the testnet example for output
 0 of `0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f`.
-Their scripts reference the code by TYPE_ID
-`0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`.
+That outpoint is static. After an xUDT code migration, replace it with the
+live cell whose type script is TYPE_ID
+`0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`
+(args `0x44ec8b96663e06cc94c8c468a4d46d7d9af69eaf418f6390c9f11bb763dda0ae`).
+Their scripts reference the code by that TYPE_ID.
 The [CID v0.1.5](https://testnet.explorer.nervos.org/transaction/0xaf8b5f1097dcbd4686156ffad14f68827d2423e1c8d187ba193627141aab98fb)
 and [Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
 migrations preserved their code TYPE_IDs. The existing testnet CID binding

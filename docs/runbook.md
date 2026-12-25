@@ -32,6 +32,8 @@ No private keys, no signing, no `.env`, no contract `deployment/` writes.
   Both retain their original code TYPE_IDs. Use the [new State registration](../README.md#orderbook-testnet-assets)
   and keep the xUDT code dependency from
   [the testnet example](../examples/cid.testnet.toml) in `[[cell_deps]]`.
+  That outpoint is static; after an xUDT code migration, replace it with the
+  live TYPE_ID cell named in the example comments.
 - CID args contain a Process Type Hash and a decodable versioned entry. The
   embedded User Lock accepts `data`, `type` and `data1`. A Process defines the
   meaning of its payload. The offline CLI creates CKB Intentions.
