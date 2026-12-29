@@ -60,12 +60,16 @@ fn main() {
         registry_path = %config.registry_path.display(),
         registry_max_entries = config.registry_max_entries,
     );
-    let stats = Arc::new(DaemonStats::new());
+    let stats = Arc::new(DaemonStats::with_timing(
+        config.poll_interval,
+        config.tick_timeout,
+    ));
     if let Some(addr) = config.health_bind {
         match spawn_health(addr, stats.clone()) {
             Ok(h) => tracing::info!(
                 target: "cid_backend",
                 event = "health.listen",
+                tick_timeout_secs = config.tick_timeout.as_secs(),
                 bind = %h.local_addr,
             ),
             Err(e) => {
@@ -186,14 +190,7 @@ fn main() {
         DigestLoop::with_workers(rpc, NopClock, ssri, loop_config, workers, Some(worker_cmds));
     loop {
         let report = digest.tick();
-        let pending = digest
-            .workers()
-            .hashes()
-            .iter()
-            .filter_map(|h| digest.workers().get(h))
-            .map(|w| w.with_state(|s| s.submit.pending.len()))
-            .sum();
-        stats.observe(&report, pending);
+        stats.observe(&report);
         std::thread::sleep(poll);
     }
 }

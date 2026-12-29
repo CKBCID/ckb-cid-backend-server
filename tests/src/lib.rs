@@ -51,23 +51,38 @@ fn contract_builders_default_to_the_workspace_revision() {
 }
 
 #[test]
-#[ignore = "filter auto-refund removed; Process.assemble owns refunds"]
-fn observability_guide_lists_the_refund_events_emitted_by_the_worker() {
-    use std::collections::BTreeSet;
-
+fn monitoring_guide_references_current_daemon_and_worker_events() {
     let guide = include_str!("../../docs/observability.md");
-    let worker = include_str!("../../crates/cid-backend-core/src/process_batch.rs");
-    let documented: BTreeSet<_> = guide
+    let sources = [
+        include_str!("../../crates/cid-backend-daemon/src/main.rs"),
+        include_str!("../../crates/cid-backend-core/src/digest_loop.rs"),
+        include_str!("../../crates/cid-backend-core/src/process.rs"),
+        include_str!("../../crates/cid-backend-core/src/process_batch.rs"),
+        include_str!("../../crates/cid-backend-core/src/ssri.rs"),
+    ];
+    let events: std::collections::BTreeSet<_> = guide
+        .split_once("## Logs")
+        .unwrap()
+        .1
         .lines()
-        .filter_map(|line| line.strip_prefix("| `refund."))
-        .filter_map(|row| row.split_once('`').map(|(event, _)| event))
+        .filter_map(|line| line.strip_prefix("| `"))
+        .flat_map(|row| row.split('|').next().unwrap().split('`').step_by(2))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
         .collect();
-    let emitted: BTreeSet<_> = worker
-        .match_indices("event = \"refund.")
-        .filter_map(|(start, prefix)| worker[start + prefix.len()..].split_once('"'))
-        .map(|(event, _)| event)
-        .collect();
-
-    assert_eq!(documented, emitted);
-    assert!(!guide.contains("refund_fee_unaffordable"));
+    for required in [
+        "tick.end",
+        "process.resolve_miss",
+        "ssri.handle_failed",
+        "process.unhealthy",
+    ] {
+        assert!(events.contains(required), "missing event {required}");
+    }
+    for event in events {
+        let pattern = format!("event = \"{event}\"");
+        assert!(
+            sources.iter().any(|source| source.contains(&pattern)),
+            "documented event {event} has no emitter"
+        );
+    }
 }

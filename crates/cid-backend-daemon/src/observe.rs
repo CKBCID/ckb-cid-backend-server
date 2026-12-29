@@ -3,11 +3,14 @@
 //! Bind with `CID_HEALTH_BIND` (unset/empty = disabled). The digest loop is
 //! not blocked: the listener runs on a background thread. State is memory-only.
 
-use cid_backend_core::digest_loop::TickReport;
+use crate::config::DEFAULT_TICK_TIMEOUT;
+use cid_backend_core::{ProcessStatus, TickReport};
 use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,17 +24,42 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Opt-in liveness port: a few dozen workers is enough for probes + scrape.
 const MAX_HEALTH_WORKERS: usize = 32;
 
+/// The HTTP thread never locks a worker or performs RPC. Only a completed tick
+/// replaces the published state. Probe deadlines use monotonic time.
 #[derive(Debug)]
 pub struct DaemonStats {
-    ticks: AtomicU64,
-    scanned: AtomicU64,
-    skipped: AtomicU64,
-    submitted: AtomicU64,
-    conflicts: AtomicU64,
-    pending_in_flight: AtomicU64,
-    last_tick_at_ms: AtomicU64,
-    ready: AtomicBool,
-    last_error: Mutex<Option<String>>,
+    poll_interval: Duration,
+    tick_timeout: Duration,
+    state: Mutex<Published>,
+}
+
+#[derive(Debug)]
+struct Published {
+    updated_at: Instant,
+    ticks: u64,
+    scanned: u64,
+    skipped: u64,
+    submitted: u64,
+    conflicts: u64,
+    last_tick_at: u64,
+    last_error: Option<String>,
+    scan_ok: bool,
+    processes: BTreeMap<[u8; 32], ProcessSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProcessSnapshot {
+    pub process_type_hash: String,
+    pub status: ProcessStatus,
+    pub healthy: bool,
+    pub scanned: u64,
+    pub skipped: u64,
+    pub submitted: u64,
+    pub conflicts: u64,
+    pub pending_in_flight: u64,
+    pub last_success_at: Option<u64>,
+    pub last_submit_at: Option<u64>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,91 +72,198 @@ pub struct StatsSnapshot {
     pub pending_in_flight: u64,
     pub last_tick_at: u64,
     pub last_error: Option<String>,
+    pub scan_ok: bool,
+    pub stale: bool,
     pub ready: bool,
+    pub not_ready_reason: Option<&'static str>,
+    pub processes: Vec<ProcessSnapshot>,
 }
 
 impl DaemonStats {
     pub fn new() -> Self {
+        Self::with_timing(Duration::ZERO, DEFAULT_TICK_TIMEOUT)
+    }
+
+    pub fn with_timing(poll_interval: Duration, tick_timeout: Duration) -> Self {
         Self {
-            ticks: AtomicU64::new(0),
-            scanned: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
-            submitted: AtomicU64::new(0),
-            conflicts: AtomicU64::new(0),
-            pending_in_flight: AtomicU64::new(0),
-            last_tick_at_ms: AtomicU64::new(0),
-            ready: AtomicBool::new(false),
-            last_error: Mutex::new(None),
+            poll_interval,
+            tick_timeout,
+            state: Mutex::new(Published {
+                updated_at: Instant::now(),
+                ticks: 0,
+                scanned: 0,
+                skipped: 0,
+                submitted: 0,
+                conflicts: 0,
+                last_tick_at: 0,
+                last_error: None,
+                scan_ok: false,
+                processes: BTreeMap::new(),
+            }),
         }
     }
 
-    pub fn observe(&self, report: &TickReport, pending_in_flight: usize) {
-        self.ticks.fetch_add(1, Ordering::Relaxed);
-        self.scanned
-            .fetch_add(report.scanned as u64, Ordering::Relaxed);
-        self.skipped
-            .fetch_add(report.skipped as u64, Ordering::Relaxed);
-        self.submitted
-            .fetch_add(report.submitted as u64, Ordering::Relaxed);
-        self.conflicts
-            .fetch_add(report.conflicts as u64, Ordering::Relaxed);
-        self.pending_in_flight
-            .store(pending_in_flight as u64, Ordering::Relaxed);
-        self.last_tick_at_ms.store(now_ms(), Ordering::Relaxed);
-        self.ready.store(report.scan_ok, Ordering::Relaxed);
-        if let Ok(mut slot) = self.last_error.lock() {
-            *slot = report.last_error.clone();
+    pub fn observe(&self, report: &TickReport) {
+        let mut state = self.state.lock().expect("daemon stats");
+        state.updated_at = Instant::now();
+        let now = now_ms();
+        state.ticks += 1;
+        state.scanned += report.scanned as u64;
+        state.skipped += report.skipped as u64;
+        state.submitted += report.submitted as u64;
+        state.conflicts += report.conflicts as u64;
+        state.last_tick_at = now;
+        state.scan_ok = report.scan_ok;
+        state.last_error.clone_from(&report.last_error);
+        state
+            .processes
+            .retain(|hash, _| report.processes.contains_key(hash));
+        for (hash, tick) in &report.processes {
+            let process = state
+                .processes
+                .entry(*hash)
+                .or_insert_with(|| ProcessSnapshot {
+                    process_type_hash: format!("0x{}", hex::encode(hash)),
+                    ..Default::default()
+                });
+            process.status = tick.status;
+            process.healthy = tick.status == ProcessStatus::Healthy;
+            process.scanned += tick.scanned as u64;
+            process.skipped += tick.skipped as u64;
+            process.submitted += tick.submitted as u64;
+            process.conflicts += tick.conflicts as u64;
+            process.pending_in_flight = tick.pending_in_flight as u64;
+            process.last_error.clone_from(&tick.last_error);
+            if process.healthy {
+                process.last_success_at = Some(now);
+            }
+            if tick.submitted > 0 {
+                process.last_submit_at = Some(now);
+            }
         }
+    }
+
+    fn stale(&self, state: &Published, now: Instant) -> bool {
+        // There is no scheduled sleep before the first tick.
+        let budget = if state.ticks == 0 {
+            self.tick_timeout
+        } else {
+            self.poll_interval.saturating_add(self.tick_timeout)
+        };
+        now.saturating_duration_since(state.updated_at) >= budget
+    }
+
+    fn not_ready_reason(state: &Published, stale: bool) -> Option<&'static str> {
+        if stale {
+            Some("tick_timeout")
+        } else if state.ticks == 0 {
+            Some("starting")
+        } else if !state.scan_ok {
+            Some("scan_failed")
+        } else if state.processes.is_empty() {
+            Some("no_processes")
+        } else if state.processes.values().any(|p| !p.healthy) {
+            Some("process_unhealthy")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        let state = self.state.lock().expect("daemon stats");
+        !self.stale(&state, Instant::now())
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        let state = self.state.lock().expect("daemon stats");
+        Self::not_ready_reason(&state, self.stale(&state, Instant::now())).is_none()
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
+        let state = self.state.lock().expect("daemon stats");
+        let stale = self.stale(&state, Instant::now());
+        let not_ready_reason = Self::not_ready_reason(&state, stale);
+        let mut processes: Vec<_> = state.processes.values().cloned().collect();
+        if stale {
+            for process in processes.iter_mut().filter(|p| p.healthy) {
+                process.status = ProcessStatus::Stale;
+                process.healthy = false;
+            }
+        }
         StatsSnapshot {
-            ticks: self.ticks.load(Ordering::Relaxed),
-            scanned: self.scanned.load(Ordering::Relaxed),
-            skipped: self.skipped.load(Ordering::Relaxed),
-            submitted: self.submitted.load(Ordering::Relaxed),
-            conflicts: self.conflicts.load(Ordering::Relaxed),
-            pending_in_flight: self.pending_in_flight.load(Ordering::Relaxed),
-            last_tick_at: self.last_tick_at_ms.load(Ordering::Relaxed),
-            last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
-            ready: self.is_ready(),
+            ticks: state.ticks,
+            scanned: state.scanned,
+            skipped: state.skipped,
+            submitted: state.submitted,
+            conflicts: state.conflicts,
+            pending_in_flight: processes.iter().map(|p| p.pending_in_flight).sum(),
+            last_tick_at: state.last_tick_at,
+            last_error: state.last_error.clone(),
+            scan_ok: state.scan_ok,
+            stale,
+            ready: not_ready_reason.is_none(),
+            not_ready_reason,
+            processes,
         }
     }
 
     fn prometheus(&self) -> String {
         let s = self.snapshot();
-        let ready = if s.ready { 1 } else { 0 };
-        format!(
-            "# HELP cid_backend_ticks_total Digest loop ticks\n\
-             # TYPE cid_backend_ticks_total counter\n\
-             cid_backend_ticks_total {}\n\
-             # TYPE cid_backend_scanned_total counter\n\
-             cid_backend_scanned_total {}\n\
-             # TYPE cid_backend_skipped_total counter\n\
-             cid_backend_skipped_total {}\n\
-             # TYPE cid_backend_submitted_total counter\n\
-             cid_backend_submitted_total {}\n\
-             # TYPE cid_backend_conflicts_total counter\n\
-             cid_backend_conflicts_total {}\n\
-             # TYPE cid_backend_pending_in_flight gauge\n\
-             cid_backend_pending_in_flight {}\n\
-             # TYPE cid_backend_last_tick_at_ms gauge\n\
-             cid_backend_last_tick_at_ms {}\n\
-             # TYPE cid_backend_ready gauge\n\
-             cid_backend_ready {}\n",
-            s.ticks,
-            s.scanned,
-            s.skipped,
-            s.submitted,
-            s.conflicts,
-            s.pending_in_flight,
-            s.last_tick_at,
-            ready
-        )
+        let mut text = String::from("# HELP cid_backend_ticks_total Digest loop ticks\n");
+        for (name, kind, value) in [
+            ("ticks_total", "counter", s.ticks),
+            ("scanned_total", "counter", s.scanned),
+            ("skipped_total", "counter", s.skipped),
+            ("submitted_total", "counter", s.submitted),
+            ("conflicts_total", "counter", s.conflicts),
+            ("pending_in_flight", "gauge", s.pending_in_flight),
+            ("last_tick_at_ms", "gauge", s.last_tick_at),
+            ("ready", "gauge", u64::from(s.ready)),
+            ("tick_stale", "gauge", u64::from(s.stale)),
+            ("processes", "gauge", s.processes.len() as u64),
+        ] {
+            writeln!(
+                text,
+                "# TYPE cid_backend_{name} {kind}\ncid_backend_{name} {value}"
+            )
+            .unwrap();
+        }
+
+        // Keep each metric family together. Only registered identities become labels.
+        type ReadValue = fn(&ProcessSnapshot) -> u64;
+        let metrics: &[(&str, &str, ReadValue)] = &[
+            ("healthy", "gauge", |p| u64::from(p.healthy)),
+            ("quarantined", "gauge", |p| {
+                u64::from(p.status == ProcessStatus::Quarantined)
+            }),
+            ("unfunded", "gauge", |p| {
+                u64::from(p.status == ProcessStatus::Unfunded)
+            }),
+            ("scanned_total", "counter", |p| p.scanned),
+            ("skipped_total", "counter", |p| p.skipped),
+            ("submitted_total", "counter", |p| p.submitted),
+            ("conflicts_total", "counter", |p| p.conflicts),
+            ("pending_in_flight", "gauge", |p| p.pending_in_flight),
+            ("last_success_at_ms", "gauge", |p| {
+                p.last_success_at.unwrap_or(0)
+            }),
+            ("last_submit_at_ms", "gauge", |p| {
+                p.last_submit_at.unwrap_or(0)
+            }),
+        ];
+        for (name, kind, value) in metrics {
+            writeln!(text, "# TYPE cid_backend_process_{name} {kind}").unwrap();
+            for p in &s.processes {
+                writeln!(
+                    text,
+                    "cid_backend_process_{name}{{process_type_hash=\"{}\"}} {}",
+                    p.process_type_hash,
+                    value(p)
+                )
+                .unwrap();
+            }
+        }
+        text
     }
 }
 
@@ -257,6 +392,12 @@ fn handle_stream(mut stream: TcpStream, stats: &DaemonStats) {
     }
     let path = parsed.path.split('?').next().unwrap_or("/");
     let (status, reason, ctype, body) = match (parsed.method.as_str(), path) {
+        ("GET", "/healthz") if !stats.is_live() => (
+            503,
+            "Service Unavailable",
+            "text/plain; charset=utf-8",
+            b"tick timeout\n".to_vec(),
+        ),
         ("GET", "/healthz") => (200, "OK", "text/plain; charset=utf-8", b"ok\n".to_vec()),
         ("GET", "/readyz") => {
             if stats.is_ready() {
@@ -419,8 +560,27 @@ mod tests {
         }
     }
 
+    fn healthy_tick() -> TickReport {
+        let worker = cid_backend_core::ProcessReport {
+            status: ProcessStatus::Healthy,
+            scanned: 3,
+            skipped: 1,
+            submitted: 1,
+            pending_in_flight: 2,
+            ..Default::default()
+        };
+        TickReport {
+            scan_ok: true,
+            scanned: worker.scanned,
+            skipped: worker.skipped,
+            submitted: worker.submitted,
+            processes: BTreeMap::from([([1; 32], worker)]),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn healthz_live_readyz_requires_successful_scan() {
+    fn healthz_live_readyz_requires_healthy_workers() {
         let stats = Arc::new(DaemonStats::new());
         let h = spawn_health("127.0.0.1:0".parse().unwrap(), stats.clone()).expect("bind");
         let base = format!("http://{}", h.local_addr);
@@ -433,18 +593,7 @@ mod tests {
         assert_eq!(code, 503);
         assert!(body.contains("not ready"));
 
-        stats.observe(
-            &TickReport {
-                scan_ok: true,
-                scanned: 3,
-                skipped: 1,
-                submitted: 1,
-                conflicts: 0,
-                last_error: None,
-                isolate_windows: 0,
-            },
-            2,
-        );
+        stats.observe(&healthy_tick());
 
         let (code, _) = get(&format!("{base}/readyz"));
         assert_eq!(code, 200);
@@ -458,6 +607,12 @@ mod tests {
         assert_eq!(v["submitted"], 1);
         assert_eq!(v["pending_in_flight"], 2);
         assert_eq!(v["ready"], true);
+        assert_eq!(v["stale"], false);
+        assert_eq!(v["processes"][0]["status"], "healthy");
+        assert_eq!(v["processes"][0]["healthy"], true);
+        assert_eq!(v["processes"][0]["pending_in_flight"], 2);
+        assert_eq!(v["processes"][0]["last_success_at"], v["last_tick_at"]);
+        assert_eq!(v["processes"][0]["last_submit_at"], v["last_tick_at"]);
 
         let (code, body) = get(&format!("{base}/metrics"));
         assert_eq!(code, 200);
@@ -610,28 +765,121 @@ mod tests {
     #[test]
     fn failed_scan_clears_readiness_and_records_last_error() {
         let stats = DaemonStats::new();
-        stats.observe(
-            &TickReport {
-                scan_ok: true,
-                ..TickReport::default()
-            },
-            0,
-        );
+        stats.observe(&healthy_tick());
         assert!(stats.is_ready());
-        stats.observe(
-            &TickReport {
-                scan_ok: false,
-                last_error: Some("scan unavailable: down".into()),
-                ..TickReport::default()
-            },
-            0,
-        );
+        stats.observe(&TickReport {
+            scan_ok: false,
+            last_error: Some("scan unavailable: down".into()),
+            ..TickReport::default()
+        });
+        assert!(stats.is_live());
+        assert_eq!(stats.snapshot().not_ready_reason, Some("scan_failed"));
         assert!(!stats.is_ready());
         assert_eq!(
             stats.snapshot().last_error.as_deref(),
             Some("scan unavailable: down")
         );
         assert_eq!(stats.snapshot().ticks, 2);
+    }
+
+    #[test]
+    fn stalled_loop_expires_before_first_tick_and_after_scheduled_sleep() {
+        let timeout = Duration::from_secs(60);
+        let poll = Duration::from_secs(90);
+        let stats = DaemonStats::with_timing(poll, timeout);
+        assert_eq!(stats.snapshot().not_ready_reason, Some("starting"));
+        {
+            let mut state = stats.state.lock().unwrap();
+            assert!(!stats.stale(
+                &state,
+                state.updated_at + timeout - Duration::from_millis(1)
+            ));
+            assert!(stats.stale(&state, state.updated_at + timeout));
+            state.updated_at -= timeout;
+        }
+        assert!(!stats.is_live());
+        assert_eq!(stats.snapshot().not_ready_reason, Some("tick_timeout"));
+
+        stats.observe(&healthy_tick());
+        assert!(stats.is_live() && stats.is_ready());
+        {
+            let mut state = stats.state.lock().unwrap();
+            assert!(!stats.stale(&state, state.updated_at + poll));
+            assert!(stats.stale(&state, state.updated_at + poll + timeout));
+            state.updated_at -= poll + timeout;
+        }
+        assert!(!stats.is_live() && !stats.is_ready());
+        let stale = stats.snapshot();
+        assert!(stale.stale && !stale.ready && !stale.processes[0].healthy);
+        assert_eq!(stale.ticks, 1);
+        assert_eq!(stale.processes[0].status, ProcessStatus::Stale);
+        let metrics = stats.prometheus();
+        assert!(metrics.contains("cid_backend_tick_stale 1\n"));
+        assert!(metrics.contains("cid_backend_ready 0\n"));
+        assert!(metrics.contains(&format!(
+            "cid_backend_process_healthy{{process_type_hash=\"0x{}\"}} 0\n",
+            "01".repeat(32)
+        )));
+        stats.observe(&healthy_tick());
+        assert!(stats.is_live() && stats.is_ready());
+        assert!(!stats.snapshot().stale);
+    }
+
+    #[test]
+    fn unhealthy_peer_blocks_readiness_until_recovery_or_removal() {
+        let stats = DaemonStats::new();
+        let mut report = healthy_tick();
+        stats.observe(&report);
+        let failed = cid_backend_core::ProcessReport {
+            status: ProcessStatus::Quarantined,
+            last_error: Some("exit 41".into()),
+            ..Default::default()
+        };
+        report.processes.insert([2; 32], failed);
+        stats.observe(&report);
+        let mixed = stats.snapshot();
+        assert!(stats.is_live() && !stats.is_ready());
+        assert_eq!(mixed.not_ready_reason, Some("process_unhealthy"));
+        assert!(mixed.processes[0].healthy);
+        assert_eq!(mixed.processes[0].submitted, 2);
+        assert_eq!(mixed.processes[1].last_success_at, None);
+        assert_eq!(mixed.processes[1].last_error.as_deref(), Some("exit 41"));
+        let peer = format!("{{process_type_hash=\"0x{}\"}}", "02".repeat(32));
+        assert!(stats
+            .prometheus()
+            .contains(&format!("cid_backend_process_quarantined{peer} 1\n")));
+
+        stats.observe(&healthy_tick());
+        assert!(stats.is_ready());
+        assert!(!stats.prometheus().contains(&peer));
+        let last_good = stats.snapshot().processes[0].clone();
+        assert!(last_good.last_success_at.is_some());
+        let mut paused = TickReport {
+            scan_ok: true,
+            ..Default::default()
+        };
+        paused.processes.insert(
+            [1; 32],
+            cid_backend_core::ProcessReport {
+                status: ProcessStatus::Unfunded,
+                ..Default::default()
+            },
+        );
+        stats.observe(&paused);
+        let paused = stats.snapshot();
+        assert!(!paused.ready);
+        assert_eq!(
+            paused.processes[0].last_success_at,
+            last_good.last_success_at
+        );
+        assert_eq!(paused.processes[0].last_submit_at, last_good.last_submit_at);
+        assert!(stats.prometheus().contains(&format!(
+            "cid_backend_process_unfunded{{process_type_hash=\"0x{}\"}} 1\n",
+            "01".repeat(32)
+        )));
+        stats.observe(&healthy_tick());
+        assert!(stats.is_ready());
+        assert_eq!(stats.snapshot().processes[0].submitted, 4);
     }
 
     struct EmptyRpc;
@@ -807,23 +1055,17 @@ mod tests {
     }
 
     #[test]
-    fn mock_tick_increments_metrics_and_sets_ready() {
+    fn empty_registry_counts_ticks_but_is_not_ready() {
         let mut loop_ = DigestLoop::new(EmptyRpc, NopClock, NoopSsri, loop_cfg());
         let stats = DaemonStats::new();
         let report = loop_.tick();
-        stats.observe(
-            &report,
-            loop_
-                .state()
-                .submit
-                .as_ref()
-                .map(|s| s.pending.len())
-                .unwrap_or(0),
-        );
+        stats.observe(&report);
         let snap = stats.snapshot();
         assert_eq!(snap.ticks, 1);
         assert!(report.scan_ok);
-        assert!(snap.ready);
+        assert!(!snap.ready);
+        assert!(stats.is_live());
+        assert_eq!(snap.not_ready_reason, Some("no_processes"));
         assert_eq!(snap.scanned, 0);
         assert!(snap.last_tick_at > 0);
     }
@@ -833,7 +1075,7 @@ mod tests {
         let mut loop_ = DigestLoop::new(DownRpc, NopClock, NoopSsri, loop_cfg());
         let stats = DaemonStats::new();
         let report = loop_.tick();
-        stats.observe(&report, 0);
+        stats.observe(&report);
         assert!(!report.scan_ok);
         assert!(!stats.is_ready());
         assert!(stats

@@ -52,6 +52,9 @@ pub enum BatchOutcome {
     /// Leave cells live and advance without caching a verdict.
     RetryLater,
     RpcUnavailable,
+    Quarantined,
+    Unfunded,
+    SsriFailed,
     /// Assemble returned none — skip this round without error.
     SkippedNone,
 }
@@ -138,8 +141,9 @@ where
     {
         let worker = state.lock().expect("process worker state");
         if worker.is_process_quarantined(process) {
+            report.last_error = Some("Process quarantined (exit 41)".into());
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Quarantined, report);
         }
         if worker.submit.pending_occupies(&process.live_cell.out_point) {
             tracing::warn!(
@@ -199,7 +203,7 @@ where
             );
             report.last_error = Some("Process context exceeds argv budget".into());
             report.skipped += batch.len();
-            return (BatchOutcome::SkippedNone, report);
+            return (BatchOutcome::SsriFailed, report);
         }
         Err(error) => {
             // Only preflight failures reach here; a failed handle call is
@@ -208,16 +212,22 @@ where
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.handle: {error}"));
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::SsriFailed, report);
         }
     };
 
+    report.last_error = feed.last_error.map(|e| format!("Process.handle: {e}"));
     // Grill 8.10: every handle call was skipped → end the round, no assemble.
     if !feed.any_handled {
         tracing::info!(target: LOG_TARGET, event = "ssri.handle_all_skipped",
             process_type_hash = %hex_pref(&hash), fed = batch.len());
         report.skipped += batch.len();
-        return (BatchOutcome::SkippedNone, report);
+        let outcome = if report.last_error.is_some() {
+            BatchOutcome::SsriFailed
+        } else {
+            BatchOutcome::SkippedNone
+        };
+        return (outcome, report);
     }
     let context = feed.context;
 
@@ -238,7 +248,7 @@ where
         Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
             mark_process_unhealthy(hash, process, state, &mut report);
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Quarantined, report);
         }
         Err(SsriError::Incompatible(STATE_CAPACITY_INSUFFICIENT))
             if can_pause_on_exit_37(process) =>
@@ -252,14 +262,14 @@ where
                 .mark_process_unfunded(process);
             report.last_error = Some("Process assembly failed (exit 37: no fee headroom)".into());
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Unfunded, report);
         }
         Err(error) => {
             tracing::warn!(target: LOG_TARGET, event = "assemble.batch_failed",
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.assemble: {error}"));
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::SsriFailed, report);
         }
     };
 
@@ -297,6 +307,7 @@ where
             return (BatchOutcome::Continue, report);
         }
         Err(PreparationError::UnsafeFunding) => {
+            report.last_error = Some("unsafe guest funding input".into());
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
@@ -310,6 +321,10 @@ where
     if let Some(outcome) =
         submit_digest(rpc.as_ref(), &params, &lease, batch, &skeleton, &mut report)
     {
+        // Unsuccessful rounds already count the entire batch.
+        if report.submitted > 0 {
+            report.skipped += feed.skipped;
+        }
         return (outcome, report);
     }
     report.skipped += batch.len();
@@ -346,6 +361,7 @@ fn submit_digest<R: Rpc>(
     {
         let worker = state.lock().expect("process worker state");
         if worker.submit.rejected_combos.contains(&fp) {
+            report.last_error = Some("previously rejected transaction".into());
             return None;
         }
     }

@@ -23,6 +23,7 @@ struct ScriptContext {
 
 pub struct ScriptedSsri {
     pub filter_requests: Mutex<Vec<Vec<u8>>>,
+    failed_handle: Option<OutPoint>,
     intention_errors: Vec<(OutPoint, i8, Option<u64>)>,
     pair_error: Option<(OutPoint, i8)>,
     assembly_error: Option<AssemblyErrorScript>,
@@ -45,6 +46,7 @@ impl ScriptedSsri {
     fn base(bounds: (u32, u32), mode: Mode) -> Self {
         Self {
             filter_requests: Mutex::new(Vec::new()),
+            failed_handle: None,
             intention_errors: Vec::new(),
             pair_error: None,
             assembly_error: None,
@@ -77,6 +79,12 @@ impl ScriptedSsri {
         _filter: impl FnMut(usize) -> Result<Vec<i8>, SsriError> + Send + 'static,
     ) -> Self {
         // Filter auto-refund removed; keep API for test call sites.
+        self
+    }
+
+    /// Feed single-cell chunks and fail only the call containing this outpoint.
+    pub fn with_failed_handle(mut self, op: OutPoint) -> Self {
+        self.failed_handle = Some(op);
         self
     }
 
@@ -151,7 +159,11 @@ impl SsriHost for ScriptedSsri {
             _ => Ok(BatchPlan {
                 max_intentions: self.bounds.1.max(1),
                 order: Order::Asc,
-                handle_size: self.bounds.1.max(1),
+                handle_size: if self.failed_handle.is_some() {
+                    1
+                } else {
+                    self.bounds.1.max(1)
+                },
             }),
         }
     }
@@ -162,6 +174,15 @@ impl SsriHost for ScriptedSsri {
             .lock()
             .unwrap()
             .push(encode_table(request).unwrap_or_default());
+        if let Some(op) = &self.failed_handle {
+            if request
+                .intentions
+                .iter()
+                .any(|cell| cell.out_point == op.as_slice())
+            {
+                return Err(SsriError::Unusable("scripted handle failure".into()));
+            }
+        }
         let mut ctx: ScriptContext = if request.context.is_empty() {
             ScriptContext::default()
         } else {

@@ -213,6 +213,8 @@ pub(crate) struct HandleFeed {
     pub context: Vec<u8>,
     /// True when at least one `Process.handle` call succeeded.
     pub any_handled: bool,
+    pub skipped: usize,
+    pub last_error: Option<SsriError>,
 }
 
 /// Feed intentions through `Process.handle` in chunks of `handle_size`,
@@ -241,6 +243,8 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
     }
     let size = handle_size as usize;
     let mut any_handled = false;
+    let mut skipped = 0;
+    let mut last_error = None;
     let mut i = 0;
     while i < intentions.len() {
         let hard_end = (i + size).min(intentions.len());
@@ -269,6 +273,8 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
                             fed = end - i,
                             %error,
                         );
+                        skipped += end - i;
+                        last_error = Some(error);
                     }
                 }
                 i = end;
@@ -276,6 +282,7 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
             }
             if end <= i + 1 {
                 // Single Intention still too large with this context — skip it.
+                skipped += 1;
                 i += 1;
                 break;
             }
@@ -285,6 +292,8 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
     Ok(HandleFeed {
         context,
         any_handled,
+        skipped,
+        last_error,
     })
 }
 

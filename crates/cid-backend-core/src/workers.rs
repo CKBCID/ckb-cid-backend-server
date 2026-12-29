@@ -170,6 +170,12 @@ impl ProcessWorker {
         &self.thread_name
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
     pub fn batch_outstanding(&self) -> bool {
         self.batch_outstanding.load(Ordering::SeqCst)
     }

@@ -667,6 +667,7 @@ fn scan_resolve_ssri_submit_confirms_on_local_dev_chain() {
         }],
         process_type_code_hashes: vec![],
         health_bind: None,
+        tick_timeout: cid_backend_daemon::config::DEFAULT_TICK_TIMEOUT,
         api_bind: None,
         allow_non_loopback_api: false,
         registry_path: std::env::temp_dir().join("cid-local-e2e-registry.json"),

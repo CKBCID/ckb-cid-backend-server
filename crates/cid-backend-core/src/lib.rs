@@ -26,8 +26,9 @@ pub use code_deps::{
     PROCESS_CODE_LABEL,
 };
 pub use digest_loop::{
-    Clock, DigestLoop, LoopConfig, LoopState, NopClock, RealClock, TickReport, WorkerCommand,
-    WorkerCommands, DEFAULT_CONFIRMATION_DEPTH, DEFAULT_MAX_ASSEMBLED_TX_BYTES,
+    Clock, DigestLoop, LoopConfig, LoopState, NopClock, ProcessReport, ProcessStatus, RealClock,
+    TickReport, WorkerCommand, WorkerCommands, DEFAULT_CONFIRMATION_DEPTH,
+    DEFAULT_MAX_ASSEMBLED_TX_BYTES,
 };
 pub use fee::{
     allocate_refund_fee_cuts, cell_occupied_capacity, fee_covers_shortfalls, fee_for_size,

@@ -180,6 +180,8 @@ mod tests {
         // Three calls still ran; the second chunk was skipped, not the round.
         assert_eq!(*ssri.calls.lock().unwrap(), 3);
         assert!(feed.any_handled);
+        assert_eq!(feed.skipped, 2);
+        assert_eq!(feed.last_error, Some(SsriError::Incompatible(21)));
         // Context never changed by the failed call: only chunks 1 and 3 landed.
         assert_eq!(feed.context, vec![0x01, 2, 1]);
     }
@@ -194,6 +196,8 @@ mod tests {
         let items: Vec<_> = (1..=2).map(scanned).collect();
         let feed = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2).unwrap();
         assert!(!feed.any_handled);
+        assert_eq!(feed.skipped, 2);
+        assert_eq!(feed.last_error, Some(SsriError::Incompatible(21)));
         assert_eq!(feed.context, vec![0x01], "context must stay untouched");
     }
 }
