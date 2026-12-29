@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use cid_backend_core::digest_loop::LoopConfig;
+    use cid_backend_core::digest_loop::{LoopConfig, ProcessStatus};
     use cid_backend_core::rpc::{out_point_key, script_hash32, Rpc, TxStatus};
     use ckb_types::core::ScriptHashType;
     use ckb_types::prelude::*;
@@ -184,10 +184,11 @@ mod tests {
         let attempts_before = loop_.rpc().submit_attempts();
         let orig_key = tx_hash.as_slice().to_vec();
         let rewind_tick = loop_.tick();
-        assert!(rewind_tick.processes[&hash]
-            .transactions
-            .confirmation_times
-            .is_empty());
+        let process = &rewind_tick.processes[&hash];
+        assert!(rewind_tick.scan_ok);
+        assert_eq!(process.status, ProcessStatus::PendingUnavailable);
+        assert!(process.last_error.is_some());
+        assert!(process.transactions.confirmation_times.is_empty());
         assert_eq!(
             rewind_tick.submitted, 0,
             "stale tip 100 vs rewind-to-90 must not release occupancy for another digest"
@@ -220,6 +221,9 @@ mod tests {
 
         loop_.rpc().set_tip(98);
         let settled = loop_.tick();
+        let process = &settled.processes[&hash];
+        assert_eq!(process.status, ProcessStatus::Healthy);
+        assert_eq!(process.transactions.confirmation_times.len(), 1);
         assert_eq!(
             settled.submitted, 1,
             "once confirmations reach depth, occupancy releases and leftover work submits"
@@ -232,6 +236,44 @@ mod tests {
             .pending
             .contains_key(&orig_key));
         assert_eq!(loop_.rpc().submitted().len(), 2);
+    }
+
+    #[test]
+    fn commit_above_tip_keeps_process_unhealthy_until_canonical_check() {
+        let rpc = FakeRpc::new();
+        let hash = script_hash32(&process_type_script(21));
+        rpc.set_tip(89);
+        rpc.insert_cell(process_cell(21, 400_0000_0000, vec![]));
+        rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
+        let mut digest = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 2)), cfg(2), 21);
+        assert_eq!(digest.tick().submitted, 1);
+
+        // Both tip reads agree, but the reported commit is still ahead of them.
+        digest.rpc().set_tip(88);
+        for _ in 0..2 {
+            let tick = digest.tick();
+            let process = &tick.processes[&hash];
+            assert!(tick.scan_ok);
+            assert_eq!(process.status, ProcessStatus::PendingUnavailable);
+            assert!(process.last_error.is_some());
+            assert_eq!(process.pending_in_flight, 1);
+            assert_eq!(process.transactions.confirming, 0);
+            assert!(process.transactions.confirmation_times.is_empty());
+        }
+
+        digest.rpc().set_tip(89);
+        let recovered = digest.tick();
+        let process = &recovered.processes[&hash];
+        assert_eq!(process.status, ProcessStatus::Healthy);
+        assert!(process.last_error.is_none());
+        assert_eq!(process.transactions.confirming, 1);
+        assert!(process.transactions.confirmation_times.is_empty());
+
+        digest.rpc().set_tip(90);
+        let settled = digest.tick();
+        let process = &settled.processes[&hash];
+        assert_eq!(process.pending_in_flight, 0);
+        assert_eq!(process.transactions.confirmation_times.len(), 1);
     }
 
     #[test]

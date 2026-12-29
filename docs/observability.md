@@ -86,7 +86,7 @@ drops its series and history when the next snapshot excludes it.
 | `ssri_failed` | Context, batch plan, all attempted handle calls or assembly failed. |
 | `scan_failed` | The worker's indexer scan failed. |
 | `batch_failed` | Inspect the validation, dry-run or submission error. |
-| `pending_unavailable` | A status or canonical block check could not confirm pending state. |
+| `pending_unavailable` | Pending state could not be verified. This includes a tip rewind during the check or a reported commit above the fresh tip. |
 | `worker_unavailable` | Check the worker thread and batch channel. |
 
 ## Prometheus
@@ -97,10 +97,14 @@ use the prefix `cid_backend_process_` and the single label `process_type_hash`.
 
 | Suffixes | Type |
 |---|---|
-| `healthy`, `quarantined`, `unfunded` | 0/1 gauges |
+| `checked`, `healthy`, `quarantined`, `unfunded` | 0/1 gauges |
 | `scanned_total`, `skipped_total`, `submitted_total`, `conflicts_total` | Counters |
 | `pending_in_flight` | Gauge |
 | `last_success_at_ms`, `last_submit_at_ms` | Unix millisecond gauges, zero until first occurrence |
+
+`checked` is zero for `not_checked`, `updating` and `stale` snapshots.
+These workers block readiness. A worker-specific failure requires both
+`checked=1` and `healthy=0` with an active loop.
 
 The HTTP thread reads an in-memory snapshot independently of worker locks
 and RPC. It accepts up to 32 simultaneous connections, rejects excess clients
@@ -150,7 +154,8 @@ and `conflicts` fields count acknowledged sends and conflicts.
 | `oldest_pending_age_seconds` | Age of the oldest tracked send at scrape time, zero when empty. |
 | `transaction_commit_duration_seconds` | Histogram from send start to first reported inclusion. |
 | `transaction_confirmation_duration_seconds` | Histogram from send start to verified settlement. |
-| `ssri_errors_total{stage,reason}` | Count of failures by stage and reason. |
+| `ssri_failures_total` | All SSRI failures, including a zero baseline before the first failure. Use this counter for rolling increases. |
+| `ssri_errors_total{stage,reason}` | Breakdown by stage and reason. Each series appears on its first failure. |
 
 Durations use monotonic time and include polling delay. A transaction can
 commit and settle in one tick. A repeated status adds no new observation.
@@ -213,7 +218,7 @@ Filter the `cid_backend` target on its `event` field.
 | `ssri.handle_failed`, `ssri.handle_skipped`, `ssri.handle_all_skipped`, `assemble.none` | Chunk processing and empty assembly |
 | `assemble.batch_failed`, `assemble.invalid`, `assemble.process_unfunded`, `process.unhealthy` | Assembly, funding and quarantine |
 | `submit.ok`, `pending.admission_unconfirmed`, `pending.committed`, `pending.settled` | Submission and confirmation |
-| `pending.status`, `pending.noncanonical`, `pending.block_lookup`, `pending.dropped`, `pending.reorg`, `reorg.tip_rewind` | Pending transaction reconciliation |
+| `pending.status`, `pending.noncanonical`, `pending.block_lookup`, `pending.tip_rewind`, `pending.commit_above_tip`, `pending.dropped`, `pending.reorg`, `reorg.tip_rewind` | Pending transaction reconciliation |
 
 For rejected transactions and conflicts, inspect the worker's `last_error`
 and counters. The current worker delegates refund construction to

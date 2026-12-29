@@ -90,7 +90,7 @@ tests:
         alertname: CIDBackendScrapeDown
         exp_alerts: []
 
-  - name: Specific worker alerts replace readiness and stalls suppress dependent alerts
+  - name: Readiness and specific worker alerts run independently while stalls suppress both
     interval: 15s
     input_series:
       - series: 'up{job="cid-backend",instance="stuck"}'
@@ -105,6 +105,8 @@ tests:
         values: '1x28'
       - series: 'cid_backend_process_healthy{job="cid-backend",instance="stuck",process_type_hash="worker-a"}'
         values: '0x28'
+      - series: 'cid_backend_process_checked{job="cid-backend",instance="stuck",process_type_hash="worker-a"}'
+        values: '1x28'
       - series: 'cid_backend_process_oldest_pending_age_seconds{job="cid-backend",instance="stuck",process_type_hash="worker-a"}'
         values: '720x28'
       - series: 'up{job="cid-backend",instance="empty"}'
@@ -128,6 +130,10 @@ tests:
       - series: 'cid_backend_process_healthy{job="cid-backend",instance="degraded",process_type_hash="worker-a"}'
         values: '0x28'
       - series: 'cid_backend_process_healthy{job="cid-backend",instance="degraded",process_type_hash="worker-b"}'
+        values: '1x28'
+      - series: 'cid_backend_process_checked{job="cid-backend",instance="degraded",process_type_hash="worker-a"}'
+        values: '1x28'
+      - series: 'cid_backend_process_checked{job="cid-backend",instance="degraded",process_type_hash="worker-b"}'
         values: '1x28'
     alert_rule_test:
       - eval_time: 15s
@@ -164,6 +170,14 @@ tests:
         exp_alerts:
           - exp_labels:
               job: cid-backend
+              instance: degraded
+              severity: critical
+            exp_annotations:
+              summary: "CID Backend is not ready on degraded"
+              description: "Readiness has failed for 2 minutes with a responsive loop. Check not_ready_reason, scan_ok and the Process registry in /stats."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+          - exp_labels:
+              job: cid-backend
               instance: empty
               severity: critical
             exp_annotations:
@@ -178,6 +192,54 @@ tests:
         exp_alerts: []
       - eval_time: 6m
         alertname: CIDBackendMetricsMissing
+        exp_alerts: []
+
+  - name: Alternating worker failures then a tip outage keep the instance alert firing until recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="mixed"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="mixed"}'
+        values: '0x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="mixed"}'
+        values: '1x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="mixed"}'
+        values: '0x23 1x4'
+      # Alternate every minute. From 3m to 6m the tip lookup prevents both checks.
+      - series: 'cid_backend_process_healthy{job="cid-backend",instance="mixed",process_type_hash="worker-a"}'
+        values: '0x3 1x3 0x3 0x11 1x4'
+      - series: 'cid_backend_process_healthy{job="cid-backend",instance="mixed",process_type_hash="worker-b"}'
+        values: '1x3 0x3 1x3 0x11 1x4'
+      - series: 'cid_backend_process_checked{job="cid-backend",instance="mixed",process_type_hash="worker-a"}'
+        values: '1x11 0x11 1x4'
+      - series: 'cid_backend_process_checked{job="cid-backend",instance="mixed",process_type_hash="worker-b"}'
+        values: '1x11 0x11 1x4'
+    alert_rule_test:
+      - eval_time: 1m45s
+        alertname: CIDBackendNotReady
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CIDBackendNotReady
+        exp_alerts: &mixed_not_ready
+          - exp_labels:
+              job: cid-backend
+              instance: mixed
+              severity: critical
+            exp_annotations:
+              summary: "CID Backend is not ready on mixed"
+              description: "Readiness has failed for 2 minutes with a responsive loop. Check not_ready_reason, scan_ok and the Process registry in /stats."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+      - eval_time: 2m
+        alertname: CIDBackendProcessUnhealthy
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: CIDBackendNotReady
+        exp_alerts: *mixed_not_ready
+      - eval_time: 5m30s
+        alertname: CIDBackendProcessUnhealthy
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CIDBackendNotReady
         exp_alerts: []
 
   - name: RPC alerts isolate endpoints and instances, combine methods and ignore low traffic
@@ -351,13 +413,19 @@ tests:
         values: '101x48'
       - series: 'cid_backend_process_intentions_backlog{job="cid-backend",instance="work",process_type_hash="worker-b"}'
         values: '100x48'
+      # The first burst creates both detail series between two scrapes.
+      - series: 'cid_backend_process_ssri_failures_total{job="cid-backend",instance="work",process_type_hash="worker-a"}'
+        values: '0x3 5x44'
       - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-a",stage="handle",reason="unusable"}'
-        values: '0x3 3x45'
+        values: '_ _ _ _ 3x44'
       - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-a",stage="assemble",reason="incompatible"}'
-        values: '0x3 3x45'
-      - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-b",stage="handle",reason="unusable"}'
-        values: '0x3 2x45'
+        values: '_ _ _ _ 2x44'
+      - series: 'cid_backend_process_ssri_failures_total{job="cid-backend",instance="work",process_type_hash="worker-b"}'
+        values: '0x3 4x44'
     alert_rule_test:
+      - eval_time: 2m45s
+        alertname: CIDBackendSSRIErrorBurst
+        exp_alerts: []
       - eval_time: 3m
         alertname: CIDBackendSSRIErrorBurst
         exp_alerts:

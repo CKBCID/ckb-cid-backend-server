@@ -529,13 +529,12 @@ where
     }
 
     fn tick_inner(&mut self, report: &mut TickReport) {
-        let tip = self.refresh_tip();
-        if tip.is_none() {
+        let Some(tip) = self.refresh_tip() else {
             // Tip/RPC unavailable — fail closed for readiness even with no workers.
             report.scan_ok = false;
             report.last_error = Some("tip unavailable".into());
             return;
-        }
+        };
         self.reconcile_pending(tip, report);
         self.sync_pending_processes();
 
@@ -836,7 +835,7 @@ where
         self.refresh_tip_only()
     }
 
-    fn reconcile_pending(&mut self, tip: Option<u64>, report: &mut TickReport) {
+    fn reconcile_pending(&mut self, start_tip: u64, report: &mut TickReport) {
         let depth = self.config.confirmation_depth.max(1);
         for (&process_hash, current) in &mut report.processes {
             let hashes: Vec<Vec<u8>> = self
@@ -935,7 +934,6 @@ where
                         block_number,
                         block_hash,
                     }) => {
-                        let start_tip = tip;
                         let Some(fresh_tip) = self.refresh_tip_only() else {
                             current
                                 .fail(ProcessStatus::PendingUnavailable, "pending tip unavailable");
@@ -944,24 +942,30 @@ where
                         let Some(worker) = self.workers.get(&process_hash) else {
                             continue;
                         };
-                        if start_tip.map(|s| fresh_tip < s).unwrap_or(false) {
+                        if fresh_tip < start_tip {
+                            current.fail(
+                                ProcessStatus::PendingUnavailable,
+                                format!("pending tip rewound from {start_tip} to {fresh_tip}"),
+                            );
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 event = "pending.tip_rewind",
                                 tx_hash = %tx_hex,
-                                from = start_tip.unwrap_or(fresh_tip),
+                                from = start_tip,
                                 to = fresh_tip,
                                 block_number,
                             );
                             continue;
                         }
                         if fresh_tip < block_number {
-                            tracing::debug!(
+                            current.fail(
+                                ProcessStatus::PendingUnavailable,
+                                format!("pending commit at block {block_number} is above tip {fresh_tip}"),
+                            );
+                            tracing::warn!(
                                 target: LOG_TARGET,
-                                event = "pending.confirming",
+                                event = "pending.commit_above_tip",
                                 tx_hash = %tx_hex,
-                                confirmations = 0,
-                                depth,
                                 block_number,
                                 tip = fresh_tip,
                             );

@@ -98,8 +98,9 @@ source of truth. Edit the file to retain changes.
   daemon. The **Process** selector narrows worker panels. Short labels show
   the first eight and last six hex digits. Use the full hash from the selector
   or `/stats` when investigating.
-- Check scrape status, readiness and the loop independently. During a stall
-  the worker timeline leaves a gap. A backlog of zero is a valid sample.
+- Check scrape status, readiness and the loop independently. The timeline
+  marks unchecked workers in gray and leaves a gap during a loop stall.
+  A backlog of zero is a valid sample.
   With no sample, check the availability panel before investigating load.
 - Compare rolling RPC error ratios and p95s with method volume. An idle
   endpoint has no meaningful ratio. Rates require at least two samples.
@@ -198,15 +199,20 @@ RPC monitoring continues while scrapes succeed.
   for 30 seconds beyond the tick deadline. Find the last `tick.start`
   without a matching `tick.end`. Check slow RPC calls and blocked workers.
   Verify `ticks` advances and `/healthz` returns 200.
-- **CIDBackendNotReady** fires after 2 minutes of failed readiness without
-  a specific Process failure. Follow `not_ready_reason` in `/stats`.
+- **CIDBackendNotReady** fires after 2 minutes of failed readiness with
+  an active loop, even if the failing Process changes between ticks.
+  Follow `not_ready_reason` in `/stats`.
   Check tip and code dependency lookups or compare the expected registrations
   with `GET /v1/processes` on the registry API. Verify `/readyz` returns 200.
 
 ### Process health
 
-**CIDBackendProcessUnhealthy** fires when a worker reports `healthy=0`
-for 2 minutes. Match `process_type_hash` to the registry's
+**CIDBackendProcessUnhealthy** fires when the same worker reports
+`checked=1` and `healthy=0` for 2 minutes. A failed tip lookup can leave
+every worker unchecked. In that case only the instance readiness alert
+fires for health. For a sustained worker failure both alerts can fire.
+Group these notifications by `job` and `instance` in Alertmanager.
+Match `process_type_hash` to the registry's
 `identity_type_hash`. Check the [worker status](observability.md#json-snapshot)
 and live state and code cells. For exit 37 inspect fee headroom. For exit
 41 check the quarantined pair's lock arguments and CID binding. Verify
@@ -253,11 +259,13 @@ least 20 requests. Break down the affected endpoint by `method`.
 ### SSRI failures
 
 **CIDBackendSSRIErrorBurst** fires when a Process accumulates at least
-5 failures in a rolling 5-minute window for 2 minutes. Group failures by
-`stage` and `reason`, then compare logs with the deployed Process binary
-and batch plan. Sparse counters first appear on use, so a first failure
-can escape a windowed increase. Check logs for isolated failures. Verify
-the worker completes fresh ticks without further increases.
+5 failures in a rolling 5-minute window for 2 minutes. The alert and
+dashboard use `cid_backend_process_ssri_failures_total`, which exposes
+zero on healthy workers before the first failure. As with any increase,
+events before the first scrape of a new worker need log verification.
+Inspect `cid_backend_process_ssri_errors_total` by `stage` and `reason`,
+then compare logs with the deployed Process binary and batch plan.
+Verify the worker completes fresh ticks without further increases.
 
 ### Transaction loss
 

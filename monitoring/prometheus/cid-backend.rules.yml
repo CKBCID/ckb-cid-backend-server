@@ -57,12 +57,11 @@ groups:
           description: "The loop has exceeded its configured timeout for 30 seconds. Inspect the last tick, RPC calls and outstanding worker batches."
           runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
 
-      # A named failing worker gets the more specific Process alert below.
+      # Keep the instance timer running even when different workers fail each tick.
       - alert: CIDBackendNotReady
         expr: |
           (cid_backend_ready{job="cid-backend"} == 0)
           and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
-          unless on (job, instance) (cid_backend_process_healthy{job="cid-backend"} == 0)
         for: 2m
         labels:
           severity: critical
@@ -74,6 +73,7 @@ groups:
       - alert: CIDBackendProcessUnhealthy
         expr: |
           (cid_backend_process_healthy{job="cid-backend"} == 0)
+          and on (job, instance, process_type_hash) (cid_backend_process_checked{job="cid-backend"} == 1)
           and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
         for: 2m
         labels:
@@ -173,7 +173,7 @@ groups:
 
       - alert: CIDBackendSSRIErrorBurst
         expr: |
-          sum by (job, instance, process_type_hash) (increase(cid_backend_process_ssri_errors_total{job="cid-backend"}[5m])) >= 5
+          (increase(cid_backend_process_ssri_failures_total{job="cid-backend"}[5m]) >= 5)
           and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
         for: 2m
         labels:

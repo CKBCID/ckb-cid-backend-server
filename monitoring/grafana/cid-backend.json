@@ -606,7 +606,7 @@
         "w": 24,
         "h": 6
       },
-      "description": "Stale loops leave gaps. Look up full Process hashes in the filter and inspect status and last_error in /stats.",
+      "description": "Unchecked workers include skipped checks and pending registry updates. Stale loops leave gaps. Inspect status and last_error in /stats.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -614,7 +614,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "label_replace((cid_backend_process_healthy{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"} + 2 * cid_backend_process_quarantined{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"} + 3 * cid_backend_process_unfunded{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"}) and on (job, instance) (cid_backend_tick_stale{job=\"cid-backend\",instance=\"$instance\"} == 0), \"worker\", \"$1…$2\", \"process_type_hash\", \"(0x........).*(......)\")",
+          "expr": "label_replace((cid_backend_process_healthy{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"} + 2 * cid_backend_process_quarantined{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"} + 3 * cid_backend_process_unfunded{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"} + 4 * (1 - cid_backend_process_checked{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"})) and on (job, instance) (cid_backend_tick_stale{job=\"cid-backend\",instance=\"$instance\"} == 0), \"worker\", \"$1…$2\", \"process_type_hash\", \"(0x........).*(......)\")",
           "legendFormat": "{{worker}}",
           "instant": false,
           "range": true
@@ -649,6 +649,11 @@
                   "text": "Unfunded",
                   "color": "orange",
                   "index": 3
+                },
+                "4": {
+                  "text": "Unchecked",
+                  "color": "gray",
+                  "index": 4
                 }
               }
             }
@@ -1741,7 +1746,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "label_replace(sum by (instance, process_type_hash) (increase(cid_backend_process_ssri_errors_total{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"}[5m])), \"worker\", \"$1…$2\", \"process_type_hash\", \"(0x........).*(......)\")",
+          "expr": "label_replace(increase(cid_backend_process_ssri_failures_total{job=\"cid-backend\",instance=\"$instance\",process_type_hash=~\"${process_type_hash:regex}\"}[5m]), \"worker\", \"$1…$2\", \"process_type_hash\", \"(0x........).*(......)\")",
           "legendFormat": "{{worker}}",
           "instant": false,
           "range": true

@@ -76,25 +76,34 @@ impl Activity {
 /// Each family is contiguous with one TYPE line. The only variable label is a
 /// registered Process identity. Empty labels select the daemon-wide series.
 pub(crate) fn write_activity(text: &mut String, prefix: &str, series: &[(String, &Activity)]) {
-    type Counter = fn(&Transactions) -> u64;
+    type Counter = fn(&Activity) -> u64;
     let counters: &[(&str, Counter)] = &[
-        ("ambiguous", |t| t.ambiguous),
-        ("rejected", |t| t.rejected),
-        ("policy_rejected", |t| t.policy_rejected),
-        ("committed", |t| t.committed),
-        ("settled", |t| t.settled),
-        ("dropped", |t| t.dropped),
-        ("reorged", |t| t.reorged),
+        ("transactions_ambiguous", |a| a.transactions.ambiguous),
+        ("transactions_rejected", |a| a.transactions.rejected),
+        ("transactions_policy_rejected", |a| {
+            a.transactions.policy_rejected
+        }),
+        ("transactions_committed", |a| a.transactions.committed),
+        ("transactions_settled", |a| a.transactions.settled),
+        ("transactions_dropped", |a| a.transactions.dropped),
+        ("transactions_reorged", |a| a.transactions.reorged),
+        // Always export a baseline for increase(), even before any stage has failed.
+        ("ssri_failures", |a| {
+            a.ssri_failures
+                .values()
+                .flat_map(|reasons| reasons.values())
+                .sum()
+        }),
     ];
     for (event, value) in counters {
-        let name = format!("{prefix}transactions_{event}_total");
+        let name = format!("{prefix}{event}_total");
         writeln!(text, "# TYPE {name} counter").unwrap();
         for (labels, activity) in series {
             text.push_str(&name);
             if !labels.is_empty() {
                 write!(text, "{{{labels}}}").unwrap();
             }
-            writeln!(text, " {}", value(&activity.transactions)).unwrap();
+            writeln!(text, " {}", value(activity)).unwrap();
         }
     }
     type Latency = fn(&Transactions) -> &Histogram;

@@ -306,6 +306,12 @@ impl DaemonStats {
         type ReadValue = fn(&ProcessSnapshot) -> u64;
         let metrics: &[(&str, &str, ReadValue)] = &[
             ("healthy", "gauge", |p| u64::from(p.healthy)),
+            ("checked", "gauge", |p| {
+                u64::from(!matches!(
+                    p.status,
+                    ProcessStatus::NotChecked | ProcessStatus::Updating | ProcessStatus::Stale
+                ))
+            }),
             ("quarantined", "gauge", |p| {
                 u64::from(p.status == ProcessStatus::Quarantined)
             }),
@@ -681,6 +687,65 @@ mod tests {
             processes: BTreeMap::from([([1; 32], worker)]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn process_checked_distinguishes_skipped_checks_from_worker_failures() {
+        let stats = DaemonStats::new();
+        let mut tick = healthy_tick();
+        let label = format!("process_type_hash=\"0x{}\"", "01".repeat(32));
+        for (status, checked, healthy) in [
+            (ProcessStatus::Healthy, 1, 1),
+            (ProcessStatus::NotChecked, 0, 0),
+            (ProcessStatus::Updating, 0, 0),
+            (ProcessStatus::ResolveFailed, 1, 0),
+            (ProcessStatus::PendingUnavailable, 1, 0),
+        ] {
+            tick.processes.get_mut(&[1; 32]).unwrap().status = status;
+            stats.observe(&tick);
+            let metrics = stats.prometheus();
+            assert!(
+                metrics.contains(&format!(
+                    "cid_backend_process_checked{{{label}}} {checked}\n"
+                )),
+                "{status:?}"
+            );
+            assert!(
+                metrics.contains(&format!(
+                    "cid_backend_process_healthy{{{label}}} {healthy}\n"
+                )),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssri_failure_counter_starts_at_zero_and_counts_the_first_burst_across_stages() {
+        use cid_backend_core::ssri::SsriStage;
+
+        let stats = DaemonStats::new();
+        let mut tick = healthy_tick();
+        let label = format!("process_type_hash=\"0x{}\"", "01".repeat(32));
+        stats.observe(&tick);
+        let before = stats.prometheus();
+        assert!(before.contains(&format!(
+            "cid_backend_process_ssri_failures_total{{{label}}} 0\n"
+        )));
+        assert!(!before.contains("cid_backend_process_ssri_errors_total{"));
+
+        let failures = &mut tick.processes.get_mut(&[1; 32]).unwrap().ssri_failures;
+        for _ in 0..4 {
+            failures.record(SsriStage::Handle, &SsriError::MethodNotFound);
+        }
+        failures.record(SsriStage::Assemble, &SsriError::ContextTooLarge);
+        stats.observe(&tick);
+        stats.observe(&healthy_tick());
+        let after = stats.prometheus();
+        assert!(after.contains(&format!(
+            "cid_backend_process_ssri_failures_total{{{label}}} 5\n"
+        )));
+        assert!(after.contains("cid_backend_ssri_failures_total 5\n"));
+        assert!(after.contains(&format!("cid_backend_process_ssri_errors_total{{{label},stage=\"handle\",reason=\"method_not_found\"}} 4\n")));
     }
 
     #[test]
