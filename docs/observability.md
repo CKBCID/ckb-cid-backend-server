@@ -86,7 +86,7 @@ drops its series and history when the next snapshot excludes it.
 | `ssri_failed` | Context, batch plan, all attempted handle calls or assembly failed. |
 | `scan_failed` | The worker's indexer scan failed. |
 | `batch_failed` | Inspect the validation, dry-run or submission error. |
-| `pending_unavailable` | Pending state could not be verified. This includes a tip rewind during the check or a reported commit above the fresh tip. |
+| `pending_unavailable` | Pending state could not be verified. This includes a tip rewind during the check or a reported commit above the fresh tip. This failure takes precedence over `updating` while a deletion waits for pending transactions. |
 | `worker_unavailable` | Check the worker thread and batch channel. |
 
 ## Prometheus

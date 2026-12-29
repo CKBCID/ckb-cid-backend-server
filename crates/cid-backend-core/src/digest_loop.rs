@@ -528,6 +528,23 @@ where
         report
     }
 
+    fn skip_for_update(&self, hash: [u8; 32], current: &mut ProcessReport) -> bool {
+        let updating = self
+            .worker_cmds
+            .as_ref()
+            .is_some_and(|cmds| cmds.has_update(hash));
+        // A deferred delete stops new work, but pending checks can still fail.
+        if updating
+            && matches!(
+                current.status,
+                ProcessStatus::NotChecked | ProcessStatus::Healthy
+            )
+        {
+            current.status = ProcessStatus::Updating;
+        }
+        updating
+    }
+
     fn tick_inner(&mut self, report: &mut TickReport) {
         let Some(tip) = self.refresh_tip() else {
             // Tip/RPC unavailable — fail closed for readiness even with no workers.
@@ -581,12 +598,7 @@ where
         // Engine tick: one Process at a time — new_context → batch → scan → handle → assemble.
         report.scan_ok = true;
         for (&hash, current) in &mut report.processes {
-            if self
-                .worker_cmds
-                .as_ref()
-                .is_some_and(|cmds| cmds.has_update(hash))
-            {
-                current.status = ProcessStatus::Updating;
+            if self.skip_for_update(hash, current) {
                 continue;
             }
             let Some(worker) = self.workers.get(&hash) else {
@@ -1134,12 +1146,7 @@ where
             current.fail(ProcessStatus::WorkerUnavailable, "worker missing");
             return;
         };
-        if self
-            .worker_cmds
-            .as_ref()
-            .is_some_and(|cmds| cmds.has_update(hash))
-        {
-            current.status = ProcessStatus::Updating;
+        if self.skip_for_update(hash, current) {
             return;
         }
         let max_size = if self.config.max_assembled_tx_bytes == 0 {
@@ -1331,6 +1338,52 @@ mod worker_cmd_tests {
             !loop_.workers().contains(&hash),
             "delete must stop idle worker"
         );
+    }
+
+    #[test]
+    fn delete_queued_after_scan_preserves_a_pending_failure_at_dispatch() {
+        let cmds = Arc::new(WorkerCommands::default());
+        let rpc = Arc::new(EmptyRpc);
+        let ssri = Arc::new(NopSsri);
+        let worker = entry([0x11; 32], [0x22; 32]);
+        let hash = worker.identity_type_hash;
+        let pool = WorkerPool::from_entries(vec![worker], rpc.clone(), ssri.clone());
+        let digest = DigestLoop::with_workers(rpc, NopClock, ssri, cfg(), pool, Some(cmds.clone()));
+        let process = ResolvedProcess {
+            type_hash: hash,
+            live_cell: LiveCell {
+                out_point: Default::default(),
+                output: Default::default(),
+                data: vec![],
+            },
+            binary: vec![],
+            code_cell: None,
+        };
+        // Enter the post-scan guard directly so the test never races a registry thread.
+        assert!(cmds.enqueue(WorkerCommand::delete(hash)));
+        let dispatch = |report: &mut ProcessReport| {
+            digest.dispatch_process_batch(
+                hash,
+                &process,
+                vec![],
+                NopSsri.get_batch_plan(&[]).unwrap(),
+                vec![],
+                report,
+            );
+        };
+        let mut healthy = ProcessReport {
+            status: ProcessStatus::Healthy,
+            ..Default::default()
+        };
+        dispatch(&mut healthy);
+        assert_eq!(healthy.status, ProcessStatus::Updating);
+
+        let mut failed = ProcessReport::default();
+        failed.fail(ProcessStatus::PendingUnavailable, "pending tip rewound");
+        dispatch(&mut failed);
+        assert_eq!(failed.status, ProcessStatus::PendingUnavailable);
+        assert_eq!(failed.last_error.as_deref(), Some("pending tip rewound"));
+        assert!(!digest.workers().get(&hash).unwrap().batch_outstanding());
     }
 
     #[test]

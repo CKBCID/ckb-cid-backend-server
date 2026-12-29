@@ -212,7 +212,13 @@ RPC monitoring continues while scrapes succeed.
 every worker unchecked. In that case only the instance readiness alert
 fires for health. For a sustained worker failure both alerts can fire.
 Group these notifications by `job` and `instance` in Alertmanager.
-Match `process_type_hash` to the registry's
+
+If a deleted Process still appears in `/stats`, check `pending_in_flight`.
+The worker stops taking new work while it waits for pending transactions.
+`pending_unavailable` remains eligible for this alert. Check the pending
+transaction RPCs and verify that the worker disappears after the queue drains.
+
+For active workers, match `process_type_hash` to the registry's
 `identity_type_hash`. Check the [worker status](observability.md#json-snapshot)
 and live state and code cells. For exit 37 inspect fee headroom. For exit
 41 check the quarantined pair's lock arguments and CID binding. Verify

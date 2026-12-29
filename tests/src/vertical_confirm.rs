@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use cid_backend_core::digest_loop::{LoopConfig, ProcessStatus};
+    use cid_backend_core::digest_loop::{DigestLoop, LoopConfig, NopClock, ProcessStatus};
     use cid_backend_core::rpc::{out_point_key, script_hash32, Rpc, TxStatus};
     use ckb_types::core::ScriptHashType;
     use ckb_types::prelude::*;
@@ -276,10 +276,9 @@ mod tests {
         assert_eq!(process.transactions.confirmation_times.len(), 1);
     }
 
-    #[test]
-    fn delete_drains_pending_without_starting_another_batch() {
+    fn deleting_process() -> (DigestLoop<FakeRpc, NopClock, ScriptedSsri>, [u8; 32]) {
         use crate::helpers::{fixture_process_entry, register_fixture};
-        use cid_backend_core::digest_loop::{DigestLoop, NopClock, WorkerCommand, WorkerCommands};
+        use cid_backend_core::digest_loop::{WorkerCommand, WorkerCommands};
         use cid_backend_core::workers::WorkerPool;
         use std::sync::Arc;
 
@@ -295,12 +294,56 @@ mod tests {
             DigestLoop::with_workers(rpc, NopClock, ssri, cfg(1), workers, Some(cmds.clone()));
         register_fixture(&mut loop_, 21);
         assert_eq!(loop_.tick().submitted, 1);
-        cmds.enqueue(WorkerCommand::delete(hash));
-        assert_eq!(
-            loop_.tick().submitted,
-            0,
-            "deleting worker must stop scheduling new work"
-        );
+        assert!(cmds.enqueue(WorkerCommand::delete(hash)));
+        (loop_, hash)
+    }
+
+    #[test]
+    fn delete_drains_pending_without_starting_another_batch() {
+        let (mut loop_, hash) = deleting_process();
+        let draining = loop_.tick();
+        assert_eq!(draining.processes[&hash].status, ProcessStatus::Updating);
+        assert_eq!(draining.submitted, 0);
+        assert_eq!(loop_.tick().submitted, 0);
+        assert!(!loop_.workers().contains(&hash));
+        assert_eq!(loop_.rpc().submitted().len(), 1);
+    }
+
+    #[test]
+    fn deferred_delete_reports_pending_failures_until_recovery_without_resubmitting() {
+        let (mut loop_, hash) = deleting_process();
+        loop_.rpc().fail_status_queries();
+        for _ in 0..2 {
+            let tick = loop_.tick();
+            let process = &tick.processes[&hash];
+            assert_eq!(process.status, ProcessStatus::PendingUnavailable);
+            assert!(process
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("pending status"));
+            assert_eq!(process.pending_in_flight, 1);
+            assert!(process.transactions.confirmation_times.is_empty());
+            assert_eq!(tick.submitted, 0);
+        }
+
+        loop_.rpc().restore_status_queries();
+        loop_.rpc().set_tip(100);
+        loop_.rpc().rewind_tip_on_next_status(90);
+        let rewind = loop_.tick();
+        let process = &rewind.processes[&hash];
+        assert_eq!(process.status, ProcessStatus::PendingUnavailable);
+        assert_eq!(process.pending_in_flight, 1);
+        assert!(process.transactions.confirmation_times.is_empty());
+        assert_eq!(rewind.submitted, 0);
+
+        let recovered = loop_.tick();
+        let process = &recovered.processes[&hash];
+        assert_eq!(process.status, ProcessStatus::Updating);
+        assert!(process.last_error.is_none());
+        assert_eq!(process.pending_in_flight, 0);
+        assert_eq!(process.transactions.confirmation_times.len(), 1);
+        assert_eq!(recovered.submitted, 0);
         assert_eq!(loop_.tick().submitted, 0);
         assert!(!loop_.workers().contains(&hash));
         assert_eq!(loop_.rpc().submitted().len(), 1);
