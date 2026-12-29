@@ -1,0 +1,16 @@
+# Standalone same-host example. In an existing deployment, merge the job and
+# rule file into the existing configuration. Keep the job name in sync with
+# the dashboard and rules. For notification routing see docs/monitoring.md.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+rule_files:
+  - cid-backend.rules.yml
+
+scrape_configs:
+  - job_name: cid-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['127.0.0.1:9100']

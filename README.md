@@ -251,6 +251,11 @@ times, SSRI failure categories and the Intention backlog. Monitoring adds
 a periodic background Indexer scan for the backlog. A missing sample is
 reported as unavailable. See the [metric definitions and queries](docs/observability.md#rpc).
 
+The [Grafana dashboard](monitoring/grafana/cid-backend.json) and
+[Prometheus alerts](monitoring/prometheus/cid-backend.rules.yml) use the
+`cid-backend` scrape job. Follow the [setup and alert runbook](docs/monitoring.md)
+to connect a data source, test rules and configure notifications.
+
 Set `observe.tick_timeout_secs` or `CID_TICK_TIMEOUT_SECS` to allow enough
 time for one round (default 60 seconds). The daemon allows the normal
 poll interval in addition to this budget between completed ticks.

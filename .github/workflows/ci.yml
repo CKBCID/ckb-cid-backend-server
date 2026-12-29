@@ -21,6 +21,23 @@ env:
   CID_DISPATCHER_REV: 9259c677a84ac075392e264b93b6573a180cefcf
 
 jobs:
+  monitoring:
+    name: Monitoring config, alert scenarios and dashboard queries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract promtool
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          bundle=prometheus-3.5.0.linux-amd64
+          curl -fsSL --retry 3 "https://github.com/prometheus/prometheus/releases/download/v3.5.0/$bundle.tar.gz" -o prom.tar.gz
+          echo 'e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  prom.tar.gz' | sha256sum -c -
+          tar -xzf prom.tar.gz "$bundle/promtool"
+          echo "$RUNNER_TEMP/$bundle" >> "$GITHUB_PATH"
+      - run: python3 scripts/check-monitoring.py
+
   test:
     name: cargo test (FakeRpc + real SSRI guest)
     runs-on: ubuntu-24.04

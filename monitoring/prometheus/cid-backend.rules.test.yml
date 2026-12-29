@@ -1,0 +1,464 @@
+rule_files:
+  - cid-backend.rules.yml
+evaluation_interval: 15s
+
+tests:
+  - name: Missing job after the last target disappears
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="gone"}'
+        values: '1x1 stale'
+      - series: 'up{job="different-job",instance="other"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: CIDBackendJobMissing
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: CIDBackendJobMissing
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              severity: critical
+            exp_annotations:
+              summary: "No CID Backend targets discovered"
+              description: "Prometheus has seen no targets for the cid-backend job for 1 minute. Check the scrape configuration and service discovery."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+      - eval_time: 1m30s
+        alertname: CIDBackendScrapeDown
+        exp_alerts: []
+
+  - name: Unreachable target, wrong port and older daemon are distinct
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="offline"}'
+        values: '0x9 1x3'
+      - series: 'up{job="cid-backend",instance="wrong-port"}'
+        values: '1x14'
+      - series: 'up{job="cid-backend",instance="old-version"}'
+        values: '1x14'
+      - series: 'cid_backend_ready{job="cid-backend",instance="old-version"}'
+        values: '1x14'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="old-version"}'
+        values: '0x14'
+      - series: 'up{job="cid-backend",instance="normal"}'
+        values: '1x14'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="normal"}'
+        values: '0x14'
+      - series: 'cid_backend_ready{job="cid-backend",instance="normal"}'
+        values: '1x14'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="normal"}'
+        values: '1x14'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: CIDBackendScrapeDown
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: CIDBackendScrapeDown
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: offline
+              severity: critical
+            exp_annotations:
+              summary: "Cannot scrape CID Backend on offline"
+              description: "Scrapes have failed for 1 minute. Check the daemon, health bind address and network path from Prometheus."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+      - eval_time: 2m
+        alertname: CIDBackendJobMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CIDBackendMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: wrong-port
+              severity: warning
+            exp_annotations:
+              summary: "CID Backend metrics missing on wrong-port"
+              description: "Scrapes succeed but a required tick, readiness or backlog availability gauge has been missing for 2 minutes. Check the target port and daemon version."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+          - exp_labels:
+              job: cid-backend
+              instance: old-version
+              severity: warning
+            exp_annotations:
+              summary: "CID Backend metrics missing on old-version"
+              description: "Scrapes succeed but a required tick, readiness or backlog availability gauge has been missing for 2 minutes. Check the target port and daemon version."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+      - eval_time: 3m
+        alertname: CIDBackendScrapeDown
+        exp_alerts: []
+
+  - name: Specific worker alerts replace readiness and stalls suppress dependent alerts
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="stuck"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="stuck"}'
+        values: '1x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="stuck"}'
+        values: '0x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="stuck"}'
+        values: '0x28'
+      - series: 'cid_backend_processes{job="cid-backend",instance="stuck"}'
+        values: '1x28'
+      - series: 'cid_backend_process_healthy{job="cid-backend",instance="stuck",process_type_hash="worker-a"}'
+        values: '0x28'
+      - series: 'cid_backend_process_oldest_pending_age_seconds{job="cid-backend",instance="stuck",process_type_hash="worker-a"}'
+        values: '720x28'
+      - series: 'up{job="cid-backend",instance="empty"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="empty"}'
+        values: '0x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="empty"}'
+        values: '0x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="empty"}'
+        values: '0x28'
+      - series: 'cid_backend_processes{job="cid-backend",instance="empty"}'
+        values: '0x28'
+      - series: 'up{job="cid-backend",instance="degraded"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="degraded"}'
+        values: '0x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="degraded"}'
+        values: '0x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="degraded"}'
+        values: '1x28'
+      - series: 'cid_backend_process_healthy{job="cid-backend",instance="degraded",process_type_hash="worker-a"}'
+        values: '0x28'
+      - series: 'cid_backend_process_healthy{job="cid-backend",instance="degraded",process_type_hash="worker-b"}'
+        values: '1x28'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: CIDBackendLoopStalled
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: CIDBackendLoopStalled
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: stuck
+              severity: critical
+            exp_annotations:
+              summary: "CID digest loop stalled on stuck"
+              description: "The loop has exceeded its configured timeout for 30 seconds. Inspect the last tick, RPC calls and outstanding worker batches."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+      - eval_time: 1m45s
+        alertname: CIDBackendProcessUnhealthy
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CIDBackendProcessUnhealthy
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: degraded
+              process_type_hash: worker-a
+              severity: critical
+            exp_annotations:
+              summary: "Unhealthy CID Process on degraded"
+              description: "Process worker-a has been unhealthy for 2 minutes. Check its status and last_error in /stats."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#process-health
+      - eval_time: 2m
+        alertname: CIDBackendNotReady
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: empty
+              severity: critical
+            exp_annotations:
+              summary: "CID Backend is not ready on empty"
+              description: "Readiness has failed for 2 minutes with a responsive loop. Check not_ready_reason, scan_ok and the Process registry in /stats."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+      - eval_time: 6m
+        alertname: CIDBackendBacklogUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CIDBackendPendingTooOld
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CIDBackendMetricsMissing
+        exp_alerts: []
+
+  - name: RPC alerts isolate endpoints and instances, combine methods and ignore low traffic
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="main"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="main"}'
+        values: '0x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="main"}'
+        values: '1x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="main"}'
+        values: '1x28'
+      - series: 'up{job="cid-backend",instance="quiet"}'
+        values: '1x28'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="quiet"}'
+        values: '0x28'
+      - series: 'cid_backend_ready{job="cid-backend",instance="quiet"}'
+        values: '1x28'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="quiet"}'
+        values: '1x28'
+      - series: 'cid_backend_rpc_requests_total{job="cid-backend",instance="main",endpoint="node",method="get_header"}'
+        values: '0+2x28'
+      - series: 'cid_backend_rpc_errors_total{job="cid-backend",instance="main",endpoint="node",method="get_header"}'
+        values: '0+1x28'
+      - series: 'cid_backend_rpc_requests_total{job="cid-backend",instance="main",endpoint="node",method="get_transaction"}'
+        values: '0+3x28'
+      - series: 'cid_backend_rpc_requests_total{job="cid-backend",instance="main",endpoint="indexer",method="get_cells"}'
+        values: '0+10x28'
+      - series: 'cid_backend_rpc_errors_total{job="cid-backend",instance="main",endpoint="indexer",method="get_cells"}'
+        values: '0x28'
+      - series: 'cid_backend_rpc_requests_total{job="cid-backend",instance="quiet",endpoint="indexer",method="get_cells"}'
+        values: '0x3 1x25'
+      - series: 'cid_backend_rpc_errors_total{job="cid-backend",instance="quiet",endpoint="indexer",method="get_cells"}'
+        values: '0x3 1x25'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="main",endpoint="indexer",method="get_cells",le="2.5"}'
+        values: '0+2x28'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="quiet",endpoint="indexer",method="get_cells",le="2.5"}'
+        values: '0x28'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="main",endpoint="indexer",method="get_cells",le="5"}'
+        values: '0+10x28'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="quiet",endpoint="indexer",method="get_cells",le="5"}'
+        values: '0x3 1x25'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="main",endpoint="indexer",method="get_cells",le="+Inf"}'
+        values: '0+10x28'
+      - series: 'cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend",instance="quiet",endpoint="indexer",method="get_cells",le="+Inf"}'
+        values: '0x3 1x25'
+    alert_rule_test:
+      - eval_time: 1m45s
+        alertname: CIDBackendRPCHighErrorRate
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: CIDBackendRPCSlow
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CIDBackendRPCHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: main
+              endpoint: node
+              severity: warning
+            exp_annotations:
+              summary: "High node RPC error rate on main"
+              description: "The 5-minute error ratio has exceeded 10% for 2 minutes with at least 20 requests. Break errors down by RPC method."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#rpc-quality
+      - eval_time: 6m
+        alertname: CIDBackendRPCSlow
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: main
+              endpoint: indexer
+              severity: warning
+            exp_annotations:
+              summary: "Slow indexer RPC on main"
+              description: "The 5-minute p95 has exceeded 2.5 seconds for 3 minutes with at least 20 requests. Check latency by RPC method and provider."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#rpc-quality
+
+  - name: A long pending send and high settlement p95 trigger independently
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="busy"}'
+        values: '1x140'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="busy"}'
+        values: '0x140'
+      - series: 'cid_backend_ready{job="cid-backend",instance="busy"}'
+        values: '1x140'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="busy"}'
+        values: '1x140'
+      - series: 'up{job="cid-backend",instance="low-volume"}'
+        values: '1x140'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="low-volume"}'
+        values: '0x140'
+      - series: 'cid_backend_ready{job="cid-backend",instance="low-volume"}'
+        values: '1x140'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="low-volume"}'
+        values: '1x140'
+      - series: 'cid_backend_process_oldest_pending_age_seconds{job="cid-backend",instance="busy",process_type_hash="worker-a"}'
+        values: '601x140'
+      - series: 'cid_backend_process_oldest_pending_age_seconds{job="cid-backend",instance="busy",process_type_hash="worker-b"}'
+        values: '600x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_count{job="cid-backend",instance="busy"}'
+        values: '0+1x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="busy",le="600"}'
+        values: '0x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="busy",le="1200"}'
+        values: '0+1x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="busy",le="+Inf"}'
+        values: '0+1x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_count{job="cid-backend",instance="low-volume"}'
+        values: '0x10 1x130'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="low-volume",le="600"}'
+        values: '0x140'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="low-volume",le="1200"}'
+        values: '0x10 1x130'
+      - series: 'cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend",instance="low-volume",le="+Inf"}'
+        values: '0x10 1x130'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CIDBackendPendingTooOld
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: busy
+              process_type_hash: worker-a
+              severity: warning
+            exp_annotations:
+              summary: "Old pending CID transaction on busy"
+              description: "Process worker-a has reported pending age above 10 minutes for 2 minutes. Check node admission and canonical confirmation depth."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-confirmation
+      - eval_time: 4m45s
+        alertname: CIDBackendConfirmationSlow
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: CIDBackendConfirmationSlow
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: busy
+              severity: warning
+            exp_annotations:
+              summary: "Slow CID settlement on busy"
+              description: "The 30-minute p95 time to settlement has exceeded 10 minutes for 5 minutes with at least 10 settlements. Check block production and confirmation depth."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-confirmation
+
+  - name: Backlog and SSRI alerts respect sampling and Process identity
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="work"}'
+        values: '1x48'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="work"}'
+        values: '0x48'
+      - series: 'cid_backend_ready{job="cid-backend",instance="work"}'
+        values: '1x48'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="work"}'
+        values: '1x48'
+      - series: 'up{job="cid-backend",instance="no-sample"}'
+        values: '1x48'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="no-sample"}'
+        values: '0x48'
+      - series: 'cid_backend_ready{job="cid-backend",instance="no-sample"}'
+        values: '1x48'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="no-sample"}'
+        values: '0x48'
+      - series: 'cid_backend_processes{job="cid-backend",instance="no-sample"}'
+        values: '2x48'
+      - series: 'cid_backend_process_intentions_backlog{job="cid-backend",instance="no-sample",process_type_hash="worker-a"}'
+        values: '150x48'
+      - series: 'cid_backend_process_intentions_backlog{job="cid-backend",instance="work",process_type_hash="worker-a"}'
+        values: '101x48'
+      - series: 'cid_backend_process_intentions_backlog{job="cid-backend",instance="work",process_type_hash="worker-b"}'
+        values: '100x48'
+      - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-a",stage="handle",reason="unusable"}'
+        values: '0x3 3x45'
+      - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-a",stage="assemble",reason="incompatible"}'
+        values: '0x3 3x45'
+      - series: 'cid_backend_process_ssri_errors_total{job="cid-backend",instance="work",process_type_hash="worker-b",stage="handle",reason="unusable"}'
+        values: '0x3 2x45'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CIDBackendSSRIErrorBurst
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: work
+              process_type_hash: worker-a
+              severity: warning
+            exp_annotations:
+              summary: "Frequent CID SSRI failures on work"
+              description: "Process worker-a has recorded at least 5 failures per 5-minute window for 2 minutes. Inspect SSRI stage and reason labels."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#ssri-failures
+      - eval_time: 6m
+        alertname: CIDBackendSSRIErrorBurst
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CIDBackendBacklogUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: no-sample
+              severity: warning
+            exp_annotations:
+              summary: "CID backlog sample unavailable on no-sample"
+              description: "Registered Processes have lacked a complete backlog sample for 5 minutes. Check backlog.unavailable logs and Indexer pagination."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#intention-backlog
+      - eval_time: 9m45s
+        alertname: CIDBackendBacklogHigh
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CIDBackendBacklogHigh
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: work
+              process_type_hash: worker-a
+              severity: warning
+            exp_annotations:
+              summary: "High CID Intention backlog on work"
+              description: "Process worker-a has more than 100 waiting Intentions for 10 minutes. Compare incoming work with submissions and settlement."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#intention-backlog
+
+  - name: Drops and reorgs are distinct events, and a counter reset is neither
+    interval: 15s
+    input_series:
+      - series: 'up{job="cid-backend",instance="affected"}'
+        values: '1x48'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="affected"}'
+        values: '0x48'
+      - series: 'cid_backend_ready{job="cid-backend",instance="affected"}'
+        values: '1x48'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="affected"}'
+        values: '1x48'
+      - series: 'up{job="cid-backend",instance="restart"}'
+        values: '1x48'
+      - series: 'cid_backend_tick_stale{job="cid-backend",instance="restart"}'
+        values: '0x48'
+      - series: 'cid_backend_ready{job="cid-backend",instance="restart"}'
+        values: '1x48'
+      - series: 'cid_backend_backlog_available{job="cid-backend",instance="restart"}'
+        values: '1x48'
+      - series: 'cid_backend_transactions_dropped_total{job="cid-backend",instance="affected"}'
+        values: '0x3 3x45'
+      - series: 'cid_backend_transactions_reorged_total{job="cid-backend",instance="affected"}'
+        values: '0x3 1x45'
+      - series: 'cid_backend_transactions_dropped_total{job="cid-backend",instance="restart"}'
+        values: '12x3 0x45'
+      - series: 'cid_backend_transactions_reorged_total{job="cid-backend",instance="restart"}'
+        values: '2x3 0x45'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: CIDBackendTransactionsReorged
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: CIDBackendTransactionsReorged
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: affected
+              severity: warning
+            exp_annotations:
+              summary: "CID transaction lost after inclusion on affected"
+              description: "A previously included transaction disappeared in the last 10 minutes. Inspect pending.reorg and verify the canonical block."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-loss
+      - eval_time: 1m45s
+        alertname: CIDBackendTransactionsDropped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CIDBackendTransactionsDropped
+        exp_alerts:
+          - exp_labels:
+              job: cid-backend
+              instance: affected
+              severity: warning
+            exp_annotations:
+              summary: "Repeated CID transaction drops on affected"
+              description: "At least 3 tracked sends disappeared before inclusion in the last 10 minutes. Inspect pending.dropped events and node pool policy."
+              runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-loss
+      - eval_time: 12m
+        alertname: CIDBackendTransactionsDropped
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CIDBackendTransactionsReorged
+        exp_alerts: []

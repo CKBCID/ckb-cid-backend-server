@@ -144,6 +144,9 @@ code pair for the worker's lifetime.
 
 ## Ops checklist
 
+Use the [monitoring setup](monitoring.md) to configure Grafana and Prometheus.
+For a firing alert, follow the [alert runbook](monitoring.md#alert-runbook).
+
 1. Configure the [current testnet deployment](../README.md#orderbook-testnet-assets)
    and enable `health_bind = "127.0.0.1:9100"` in the existing `[observe]` section.
 2. Start the daemon with `--config examples/cid.testnet.toml`.

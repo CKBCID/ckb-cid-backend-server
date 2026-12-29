@@ -1,5 +1,8 @@
 # Monitoring the CID backend
 
+For the ready-to-import Grafana dashboard, Prometheus scrape configuration
+and alert thresholds, see the [monitoring setup and runbook](monitoring.md).
+
 ## Enable the listener
 
 Add these settings to the existing `[observe]` section of the daemon TOML.

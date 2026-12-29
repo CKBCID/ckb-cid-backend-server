@@ -828,6 +828,44 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_and_prometheus_rules_reference_exported_metrics() {
+        // PromQL accepts unknown metrics. Check names against the daemon's
+        // actual TYPE declarations, including sparse and conditional series.
+        let stats = DaemonStats::new();
+        let sample = BacklogSample {
+            completed_at: Instant::now(),
+            sampled_at_ms: 12345,
+            counts: BTreeMap::from([([1; 32], 0)]),
+        };
+        stats.observe_with_backlog(&healthy_tick(), Some(&sample));
+        let mut metrics = std::collections::HashSet::new();
+        let output = stats.prometheus();
+        for line in output
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+        {
+            let (name, kind) = line.split_once(' ').unwrap();
+            if kind == "histogram" {
+                for suffix in ["bucket", "sum", "count"] {
+                    metrics.insert(format!("{name}_{suffix}"));
+                }
+            } else {
+                metrics.insert(name.to_owned());
+            }
+        }
+        for source in [
+            include_str!("../../../monitoring/grafana/cid-backend.json"),
+            include_str!("../../../monitoring/prometheus/cid-backend.rules.yml"),
+        ] {
+            let names =
+                source.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | ':'));
+            for name in names.filter(|s| s.starts_with("cid_backend_")) {
+                assert!(metrics.contains(name), "unknown monitoring metric {name}");
+            }
+        }
+    }
+
+    #[test]
     fn rpc_series_update_between_ticks_without_changing_health() {
         use crate::rpc_metrics::Endpoint;
         let stats = DaemonStats::new();

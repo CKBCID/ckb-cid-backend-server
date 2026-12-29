@@ -1,0 +1,11 @@
+# Keep the dashboard JSON in its own directory, separate from provisioning.
+apiVersion: 1
+providers:
+  - name: CID Backend
+    type: file
+    folder: CID
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: ${CID_DASHBOARDS_PATH}
