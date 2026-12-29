@@ -16,7 +16,7 @@ use crate::ssri::{
 };
 use crate::submit::{dry_run_gate, submit_execution, transaction_fingerprint, DryRunGate};
 use crate::type_id::TYPE_ID_CODE_HASH;
-use crate::worker_commands::{Submission, WorkerCommands};
+use crate::worker_commands::{BatchCancellation, Submission, WorkerCommands};
 use crate::workers::ProcessWorkerState;
 use cid_intention_filter::BatchPlan;
 use cid_process_executor::AssembledTx;
@@ -49,6 +49,8 @@ pub enum BatchOutcome {
     SubmittedProcess,
     Submitted,
     Continue,
+    /// A queued registration or deletion prevented submission.
+    CancelledForUpdate,
     ProcessOccupied,
     /// Leave cells live and advance without caching a verdict.
     RetryLater,
@@ -99,27 +101,44 @@ struct BatchLease<'a> {
 }
 
 impl BatchLease<'_> {
-    fn epoch_changed(&self) -> bool {
-        self.epoch.load(Ordering::SeqCst) != self.job_epoch
-    }
-
-    fn cancelled(&self) -> bool {
-        self.epoch_changed() || self.commands.is_some_and(|cmds| cmds.has_update(self.hash))
-    }
-
-    fn begin_submission(&self) -> Result<Option<Submission<'_>>, ()> {
-        if self.epoch_changed() {
-            return Err(());
+    fn check_epoch(&self) -> Result<(), BatchCancellation> {
+        if self.epoch.load(Ordering::SeqCst) != self.job_epoch {
+            return Err(BatchCancellation::WorkerError(
+                "worker: RunBatch cancelled (stale epoch)",
+            ));
         }
+        Ok(())
+    }
+
+    fn ensure_current(&self) -> Result<(), BatchCancellation> {
+        self.check_epoch()?;
+        if let Some(commands) = self.commands {
+            commands.ensure_current(self.hash)?;
+        }
+        Ok(())
+    }
+
+    fn begin_submission(&self) -> Result<Option<Submission<'_>>, BatchCancellation> {
+        self.check_epoch()?;
         self.commands
-            .map(|cmds| cmds.begin_submission(self.hash).ok_or(()))
+            .map(|cmds| cmds.begin_submission(self.hash))
             .transpose()
     }
 }
 
-fn mark_cancelled(report: &mut BatchReportDelta, skipped: usize) {
+fn mark_cancelled(
+    report: &mut BatchReportDelta,
+    skipped: usize,
+    reason: BatchCancellation,
+) -> BatchOutcome {
     report.skipped += skipped;
-    report.last_error = Some("worker: RunBatch cancelled".into());
+    match reason {
+        BatchCancellation::RegistryUpdate => BatchOutcome::CancelledForUpdate,
+        BatchCancellation::WorkerError(error) => {
+            report.last_error = Some(error.into());
+            BatchOutcome::Continue
+        }
+    }
 }
 
 pub(crate) fn run_process_batch<R, S>(
@@ -164,9 +183,8 @@ where
         }
     }
 
-    if lease.cancelled() {
-        mark_cancelled(&mut report, batch.len());
-        return (BatchOutcome::Continue, report);
+    if let Err(reason) = lease.ensure_current() {
+        return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
     let cell_deps = draft_cell_deps_for_batch(process, params.tick_cell_deps);
@@ -240,9 +258,8 @@ where
     }
     let context = feed.context;
 
-    if lease.cancelled() {
-        mark_cancelled(&mut report, batch.len());
-        return (BatchOutcome::Continue, report);
+    if let Err(reason) = lease.ensure_current() {
+        return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
     let cells = draft_cells_for_feed(batch, process);
@@ -412,9 +429,9 @@ fn submit_digest<R: Rpc>(
     }
 
     let mut worker = state.lock().expect("process worker state");
-    let Ok(submission) = lease.begin_submission() else {
-        mark_cancelled(report, batch.len());
-        return Some(BatchOutcome::Continue);
+    let submission = match lease.begin_submission() {
+        Ok(submission) => submission,
+        Err(reason) => return Some(mark_cancelled(report, batch.len(), reason)),
     };
     let result = submit_execution(rpc, skeleton, &mut worker.submit, &consumed);
     if let Some(submission) = submission.as_ref() {

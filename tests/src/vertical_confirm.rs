@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use cid_backend_core::digest_loop::{DigestLoop, LoopConfig, NopClock, ProcessStatus};
+    use cid_backend_core::digest_loop::{
+        DigestLoop, LoopConfig, NopClock, ProcessStatus, WorkerCommand, WorkerCommands,
+    };
     use cid_backend_core::rpc::{out_point_key, script_hash32, Rpc, TxStatus};
     use ckb_types::core::ScriptHashType;
     use ckb_types::prelude::*;
@@ -276,26 +278,116 @@ mod tests {
         assert_eq!(process.transactions.confirmation_times.len(), 1);
     }
 
-    fn deleting_process() -> (DigestLoop<FakeRpc, NopClock, ScriptedSsri>, [u8; 32]) {
-        use crate::helpers::{fixture_process_entry, register_fixture};
-        use cid_backend_core::digest_loop::{WorkerCommand, WorkerCommands};
+    fn process_for_delete(
+        delete_on_intention: Option<u8>,
+    ) -> (DigestLoop<FakeRpc, NopClock, ScriptedSsri>, [u8; 32]) {
+        use crate::helpers::{fixture_process_entry, out_point, register_fixture};
         use cid_backend_core::workers::WorkerPool;
         use std::sync::Arc;
 
         let rpc = Arc::new(FakeRpc::new());
-        let ssri = Arc::new(ScriptedSsri::mimic((1, 1)));
         let cmds = Arc::new(WorkerCommands::default());
-        let workers = WorkerPool::new(rpc.clone(), ssri.clone());
         let hash = fixture_process_entry(21).identity_type_hash;
+        let mut ssri = ScriptedSsri::mimic((1, 1));
+        if let Some(id) = delete_on_intention {
+            let commands = cmds.clone();
+            let target = out_point(id, 0);
+            // Queue DELETE during assembly, then allow the valid draft to reach admission.
+            ssri = ssri.with_assembly_error(move |inputs, _| {
+                if inputs.contains(&target) {
+                    assert!(commands.enqueue(WorkerCommand::delete(hash)));
+                }
+                None
+            });
+        }
+        let ssri = Arc::new(ssri);
+        let workers = WorkerPool::new(rpc.clone(), ssri.clone());
         rpc.insert_cell(process_cell(21, 400_0000_0000, vec![]));
         rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
         rpc.insert_cell(intention_cell(2, hash, 100_0000_0000));
-        let mut loop_ =
-            DigestLoop::with_workers(rpc, NopClock, ssri, cfg(1), workers, Some(cmds.clone()));
+        let mut loop_ = DigestLoop::with_workers(rpc, NopClock, ssri, cfg(1), workers, Some(cmds));
         register_fixture(&mut loop_, 21);
-        assert_eq!(loop_.tick().submitted, 1);
-        assert!(cmds.enqueue(WorkerCommand::delete(hash)));
         (loop_, hash)
+    }
+
+    fn deleting_process() -> (DigestLoop<FakeRpc, NopClock, ScriptedSsri>, [u8; 32]) {
+        let (mut loop_, hash) = process_for_delete(None);
+        assert_eq!(loop_.tick().submitted, 1);
+        assert!(loop_
+            .worker_cmds()
+            .unwrap()
+            .enqueue(WorkerCommand::delete(hash)));
+        (loop_, hash)
+    }
+
+    #[test]
+    fn delete_during_assembly_cancels_submission_without_failing_the_worker() {
+        let (mut digest, hash) = process_for_delete(Some(1));
+        let tick = digest.tick();
+        let process = &tick.processes[&hash];
+        assert_eq!(digest.rpc().dry_run_attempts(), 1);
+        assert_eq!(digest.rpc().submit_attempts(), 0);
+        assert_eq!(process.skipped, 1);
+        assert_eq!(process.status, ProcessStatus::Updating);
+        assert!(process.last_error.is_none());
+        assert!(tick.last_error.is_none());
+        assert!(digest.tick().processes.is_empty());
+    }
+
+    #[test]
+    fn delete_during_assembly_preserves_an_earlier_pending_failure() {
+        let (mut digest, hash) = process_for_delete(Some(2));
+        assert_eq!(digest.tick().submitted, 1);
+        // The state has advanced again, so the first transaction no longer occupies it.
+        let rpc = digest.rpc();
+        let mut state = rpc.get_live_process_by_type_hash(&hash).unwrap().unwrap();
+        rpc.consume(&state.out_point);
+        state.out_point = crate::helpers::out_point(0x51, 0);
+        rpc.insert_cell(state);
+        rpc.fail_status_queries();
+
+        let tick = digest.tick();
+        let process = &tick.processes[&hash];
+        assert_eq!(digest.rpc().dry_run_attempts(), 2);
+        assert_eq!(digest.rpc().submit_attempts(), 1);
+        assert_eq!(process.skipped, 1);
+        assert_eq!(process.pending_in_flight, 1);
+        assert_eq!(process.status, ProcessStatus::PendingUnavailable);
+        assert!(process
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("injected status unavailable"));
+        assert_eq!(tick.last_error, process.last_error);
+
+        digest.rpc().restore_status_queries();
+        let recovered = digest.tick();
+        assert_eq!(recovered.processes[&hash].status, ProcessStatus::Updating);
+        assert_eq!(recovered.processes[&hash].pending_in_flight, 0);
+        assert!(digest.tick().processes.is_empty());
+        assert_eq!(digest.rpc().submit_attempts(), 1);
+    }
+
+    #[test]
+    fn delete_after_submission_admission_keeps_the_submitted_transaction() {
+        let (mut digest, hash) = process_for_delete(None);
+        let commands = digest.worker_cmds().unwrap();
+        digest.rpc().after_next_submit(move || {
+            assert!(commands.enqueue(WorkerCommand::delete(hash)));
+        });
+
+        let sent = digest.tick();
+        let process = &sent.processes[&hash];
+        assert_eq!(process.submitted, 1);
+        assert_eq!(process.pending_in_flight, 1);
+        assert!(process.last_error.is_none());
+
+        let drained = digest.tick();
+        let process = &drained.processes[&hash];
+        assert_eq!(process.status, ProcessStatus::Updating);
+        assert_eq!(process.transactions.confirmation_times.len(), 1);
+        assert!(digest.tick().processes.is_empty());
+        assert_eq!(digest.rpc().submit_attempts(), 1);
     }
 
     #[test]

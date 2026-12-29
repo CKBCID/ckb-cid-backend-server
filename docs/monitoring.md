@@ -215,6 +215,8 @@ Group these notifications by `job` and `instance` in Alertmanager.
 
 If a deleted Process still appears in `/stats`, check `pending_in_flight`.
 The worker stops taking new work while it waits for pending transactions.
+A registry change that cancels a batch before submission appears as
+`updating` and does not trigger a Process failure alert on its own.
 `pending_unavailable` remains eligible for this alert. Check the pending
 transaction RPCs and verify that the worker disappears after the queue drains.
 

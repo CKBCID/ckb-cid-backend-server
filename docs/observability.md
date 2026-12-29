@@ -89,6 +89,11 @@ drops its series and history when the next snapshot excludes it.
 | `pending_unavailable` | Pending state could not be verified. This includes a tip rewind during the check or a reported commit above the fresh tip. This failure takes precedence over `updating` while a deletion waits for pending transactions. |
 | `worker_unavailable` | Check the worker thread and batch channel. |
 
+When a registration or deletion cancels a dispatched batch before submission,
+the worker counts the skipped Intentions and reports `updating`. An earlier
+`pending_unavailable` result and its diagnostic survive the cancellation.
+Once submission has been admitted, the worker records the actual outcome.
+
 ## Prometheus
 
 `GET /metrics` keeps the existing `cid_backend_` series and adds

@@ -9,6 +9,7 @@ use crate::scan::{scan_intentions_for_process, ScannedIntention};
 use crate::ssri::{validate_batch_plan, SsriFailures, SsriHost, SsriStage};
 use crate::submit::{execution_code_key, SubmitState};
 use crate::type_id::TypeIdCodeDep;
+use crate::worker_commands::BatchCancellation;
 pub use crate::worker_commands::{WorkerCommand, WorkerCommands};
 use crate::workers::{WorkerPool, WorkerRemoveError};
 use cid_intention_filter::BatchPlan;
@@ -136,6 +137,16 @@ impl ProcessReport {
         self.last_error = Some(error.into());
     }
 
+    fn mark_updating(&mut self) {
+        // A registry change stops new work but must not mask a pending check failure.
+        if matches!(
+            self.status,
+            ProcessStatus::NotChecked | ProcessStatus::Healthy
+        ) {
+            self.status = ProcessStatus::Updating;
+        }
+    }
+
     fn apply_batch(&mut self, outcome: BatchOutcome, delta: BatchReportDelta) {
         self.submitted += delta.submitted;
         self.skipped += delta.skipped;
@@ -144,6 +155,13 @@ impl ProcessReport {
         self.transactions.policy_rejected += delta.policy_rejected;
         self.transactions.ambiguous += delta.ambiguous;
         self.ssri_failures.merge(&delta.ssri_failures);
+        if outcome == BatchOutcome::CancelledForUpdate {
+            self.mark_updating();
+            if self.last_error.is_none() {
+                self.last_error = delta.last_error;
+            }
+            return;
+        }
         if let Some(error) = delta.last_error {
             // A conflict or an isolated skipped chunk can coexist with a working Process.
             if delta.conflicts > 0 || delta.submitted > 0 || outcome == BatchOutcome::SkippedNone {
@@ -529,20 +547,17 @@ where
     }
 
     fn skip_for_update(&self, hash: [u8; 32], current: &mut ProcessReport) -> bool {
-        let updating = self
-            .worker_cmds
-            .as_ref()
-            .is_some_and(|cmds| cmds.has_update(hash));
-        // A deferred delete stops new work, but pending checks can still fail.
-        if updating
-            && matches!(
-                current.status,
-                ProcessStatus::NotChecked | ProcessStatus::Healthy
-            )
-        {
-            current.status = ProcessStatus::Updating;
+        let Some(commands) = &self.worker_cmds else {
+            return false;
+        };
+        match commands.ensure_current(hash) {
+            Ok(()) => return false,
+            Err(BatchCancellation::RegistryUpdate) => current.mark_updating(),
+            Err(BatchCancellation::WorkerError(error)) => {
+                current.fail(ProcessStatus::WorkerUnavailable, error);
+            }
         }
-        updating
+        true
     }
 
     fn tick_inner(&mut self, report: &mut TickReport) {

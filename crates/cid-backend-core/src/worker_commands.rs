@@ -1,6 +1,6 @@
 use crate::process::ProcessEntry;
 use std::collections::HashSet;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// Deferred register/delete from the HTTP registry API (applied at tick start).
 #[derive(Clone, Debug)]
@@ -53,6 +53,12 @@ pub enum RegistrationQueueError<E> {
     Busy,
     Unavailable,
     Persist(E),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BatchCancellation {
+    RegistryUpdate,
+    WorkerError(&'static str),
 }
 
 /// Serializes registry updates with admission to each transaction submission.
@@ -118,18 +124,36 @@ impl WorkerCommands {
         self.state.lock().expect("worker commands").queue.clone()
     }
 
-    pub(crate) fn has_update(&self, hash: [u8; 32]) -> bool {
-        self.state.lock().map_or(true, |state| {
-            state.queue.iter().any(|cmd| cmd.identity() == hash)
-        })
+    // Decide why a batch stopped under the same lock that admits a submission.
+    fn current_state(
+        &self,
+        hash: [u8; 32],
+    ) -> Result<MutexGuard<'_, CommandState>, BatchCancellation> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| BatchCancellation::WorkerError("worker command queue unavailable"))?;
+        if state.queue.iter().any(|cmd| cmd.identity() == hash) {
+            return Err(BatchCancellation::RegistryUpdate);
+        }
+        Ok(state)
     }
 
-    pub(crate) fn begin_submission(&self, hash: [u8; 32]) -> Option<Submission<'_>> {
-        let mut state = self.state.lock().ok()?;
-        if state.queue.iter().any(|cmd| cmd.identity() == hash) || !state.submitting.insert(hash) {
-            return None;
+    pub(crate) fn ensure_current(&self, hash: [u8; 32]) -> Result<(), BatchCancellation> {
+        self.current_state(hash).map(drop)
+    }
+
+    pub(crate) fn begin_submission(
+        &self,
+        hash: [u8; 32],
+    ) -> Result<Submission<'_>, BatchCancellation> {
+        let mut state = self.current_state(hash)?;
+        if !state.submitting.insert(hash) {
+            return Err(BatchCancellation::WorkerError(
+                "worker submission already in progress",
+            ));
         }
-        Some(Submission {
+        Ok(Submission {
             commands: self,
             hash,
         })
@@ -191,6 +215,10 @@ mod tests {
         let persist = || -> Result<(), ()> { panic!("busy rebind must not persist") };
 
         let send = commands.begin_submission(hash).unwrap();
+        assert!(matches!(
+            commands.begin_submission(hash),
+            Err(BatchCancellation::WorkerError(_))
+        ));
         assert_eq!(
             commands.enqueue_registration(entry.clone(), true, persist),
             Err(RegistrationQueueError::Busy)
@@ -208,6 +236,13 @@ mod tests {
             .enqueue_registration(entry, true, || Ok::<_, ()>(()))
             .unwrap();
         assert_eq!(commands.queued().len(), 1);
-        assert!(commands.begin_submission(hash).is_none());
+        assert_eq!(
+            commands.ensure_current(hash),
+            Err(BatchCancellation::RegistryUpdate)
+        );
+        assert_eq!(
+            commands.begin_submission(hash).err(),
+            Some(BatchCancellation::RegistryUpdate)
+        );
     }
 }
