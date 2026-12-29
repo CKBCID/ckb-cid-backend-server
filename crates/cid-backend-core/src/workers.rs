@@ -170,6 +170,12 @@ impl ProcessWorker {
         &self.thread_name
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
     pub fn batch_outstanding(&self) -> bool {
         self.batch_outstanding.load(Ordering::SeqCst)
     }
@@ -709,6 +715,7 @@ mod tests {
             w.submit.pending.insert(
                 vec![0x01],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,
@@ -736,6 +743,7 @@ mod tests {
             w.submit.pending.insert(
                 vec![0x99],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,

@@ -14,6 +14,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const DEFAULT_TICK_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub node_url: String,
@@ -35,6 +37,8 @@ pub struct DaemonConfig {
     pub process_type_code_hashes: Vec<[u8; 32]>,
     /// Optional health/stats bind. Unset/empty disables the listener.
     pub health_bind: Option<SocketAddr>,
+    /// Maximum duration of one digest tick, excluding the poll interval.
+    pub tick_timeout: Duration,
     /// Optional Process registry HTTP API bind. Unset/empty disables the listener.
     pub api_bind: Option<SocketAddr>,
     /// When false (default), `api_bind` must be loopback. Explicit opt-in required
@@ -354,6 +358,8 @@ struct LoopSection {
 struct ObserveSection {
     #[serde(default)]
     health_bind: Option<String>,
+    #[serde(default)]
+    tick_timeout_secs: Option<u64>,
     /// Process registry HTTP API bind (POST/GET/DELETE /v1/processes).
     #[serde(default)]
     api_bind: Option<String>,
@@ -539,7 +545,7 @@ fn merge<F: Fn(&str) -> Option<String>>(
     };
 
     let secs = match nonempty(&get, "CID_POLL_INTERVAL_SECS") {
-        Some(raw) => parse_poll_secs(&raw)?,
+        Some(raw) => parse_positive_secs(&raw, "CID_POLL_INTERVAL_SECS")?,
         None => match digest.poll_interval_secs {
             Some(n) => {
                 if n == 0 {
@@ -647,6 +653,19 @@ fn merge<F: Fn(&str) -> Option<String>>(
         None => match observe.health_bind.filter(|s| !s.trim().is_empty()) {
             Some(s) => Some(parse_health_bind(&s)?),
             None => None,
+        },
+    };
+
+    let tick_timeout = match nonempty(&get, "CID_TICK_TIMEOUT_SECS") {
+        Some(raw) => Duration::from_secs(parse_positive_secs(&raw, "CID_TICK_TIMEOUT_SECS")?),
+        None => match observe.tick_timeout_secs {
+            Some(0) => {
+                return Err(ConfigError::Invalid(
+                    "observe.tick_timeout_secs must be >= 1".into(),
+                ));
+            }
+            Some(n) => Duration::from_secs(n),
+            None => DEFAULT_TICK_TIMEOUT,
         },
     };
 
@@ -784,6 +803,7 @@ fn merge<F: Fn(&str) -> Option<String>>(
         type_id_code_deps,
         process_type_code_hashes,
         health_bind,
+        tick_timeout,
         api_bind,
         allow_non_loopback_api,
         registry_path,
@@ -903,14 +923,12 @@ fn parse_bool_flag(s: &str, label: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_poll_secs(raw: &str) -> Result<u64, ConfigError> {
+fn parse_positive_secs(raw: &str, label: &str) -> Result<u64, ConfigError> {
     let secs: u64 = raw
         .parse()
-        .map_err(|_| ConfigError::Invalid("CID_POLL_INTERVAL_SECS not u64".into()))?;
+        .map_err(|_| ConfigError::Invalid(format!("{label} not u64")))?;
     if secs == 0 {
-        return Err(ConfigError::Invalid(
-            "CID_POLL_INTERVAL_SECS must be >= 1".into(),
-        ));
+        return Err(ConfigError::Invalid(format!("{label} must be >= 1")));
     }
     Ok(secs)
 }
@@ -1176,6 +1194,7 @@ log_format = "pretty"
         assert!(cfg.type_id_code_deps.is_empty());
         assert!(cfg.process_type_code_hashes.is_empty());
         assert!(cfg.health_bind.is_none());
+        assert_eq!(cfg.tick_timeout, Duration::from_secs(60));
         assert_eq!(cfg.confirmation_depth, DEFAULT_CONFIRMATION_DEPTH);
         assert_eq!(cfg.fee_rate, DEFAULT_FEE_RATE);
         assert!(
@@ -1605,6 +1624,36 @@ fee_rate = 1000
         })
         .unwrap();
         assert_eq!(cfg.health_bind.unwrap().to_string(), "127.0.0.1:9100");
+    }
+
+    #[test]
+    fn tick_timeout_uses_nonempty_env_over_toml() {
+        let p = write_toml(&format!("{}\ntick_timeout_secs = 15\n", minimal_toml()));
+        for (raw, expected) in [(None, 15), (Some(""), 15), (Some("1"), 1)] {
+            let cfg = DaemonConfig::from_file_and_vars(Some(&p), |k| match k {
+                "CID_TICK_TIMEOUT_SECS" => raw.map(String::from),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(cfg.tick_timeout, Duration::from_secs(expected));
+        }
+    }
+
+    #[test]
+    fn tick_timeout_requires_positive_integer_seconds() {
+        for raw in ["0", "-1", "invalid"] {
+            let err = DaemonConfig::from_vars(|k| match k {
+                "CID_TICK_TIMEOUT_SECS" => Some(raw.into()),
+                other => required_env(other),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("CID_TICK_TIMEOUT_SECS"));
+        }
+        for raw in ["0", "-1", "\"invalid\""] {
+            let p = write_toml(&format!("{}\ntick_timeout_secs = {raw}\n", minimal_toml()));
+            let err = DaemonConfig::from_file_and_vars(Some(&p), |_| None).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)));
+        }
     }
 
     #[test]

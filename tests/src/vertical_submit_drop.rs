@@ -63,6 +63,9 @@ mod tests {
         );
 
         let second = loop_.tick();
+        let tx = &second.processes[&hash].transactions;
+        assert_eq!((tx.dropped, tx.reorged), (1, 0));
+        assert!(tx.commit_times.is_empty() && tx.confirmation_times.is_empty());
         assert_eq!(second.submitted, 1, "dropped pending must be retryable");
         assert_eq!(second.conflicts, 0);
         assert!(loop_

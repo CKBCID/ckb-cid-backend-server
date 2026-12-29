@@ -6,16 +6,17 @@ use crate::process_batch::{BatchOutcome, BatchReportDelta};
 use crate::process_busy::ProcessBusyMap;
 use crate::rpc::{out_point_key, Rpc, RpcError, TxStatus};
 use crate::scan::{scan_intentions_for_process, ScannedIntention};
-use crate::ssri::{validate_batch_plan, SsriHost};
+use crate::ssri::{validate_batch_plan, SsriFailures, SsriHost, SsriStage};
 use crate::submit::{execution_code_key, SubmitState};
 use crate::type_id::TypeIdCodeDep;
+use crate::worker_commands::BatchCancellation;
 pub use crate::worker_commands::{WorkerCommand, WorkerCommands};
 use crate::workers::{WorkerPool, WorkerRemoveError};
 use cid_intention_filter::BatchPlan;
 use ckb_types::core::ScriptHashType;
 use ckb_types::packed::{Byte32, CellDep};
 use ckb_types::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,18 +83,116 @@ pub struct LoopState {
     pub submit: Option<SubmitState>,
 }
 
+/// Result for one worker on the current tick. A missing check never implies success.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessStatus {
+    #[default]
+    NotChecked,
+    /// The health listener invalidated the previous healthy snapshot.
+    Stale,
+    Healthy,
+    Updating,
+    ResolveFailed,
+    Quarantined,
+    Unfunded,
+    SsriFailed,
+    ScanFailed,
+    BatchFailed,
+    PendingUnavailable,
+    WorkerUnavailable,
+}
+
+/// Events from this tick only. Latencies follow one send attempt through
+/// repeated polls, with a separate sample for the first inclusion and settlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransactionReport {
+    pub commit_times: Vec<Duration>,
+    pub confirmation_times: Vec<Duration>,
+    pub dropped: usize,
+    pub reorged: usize,
+    pub rejected: usize,
+    pub policy_rejected: usize,
+    pub ambiguous: usize,
+    pub confirming: usize,
+    pub oldest_pending: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessReport {
+    pub transactions: TransactionReport,
+    pub ssri_failures: SsriFailures,
+    pub status: ProcessStatus,
+    pub scanned: usize,
+    pub skipped: usize,
+    pub submitted: usize,
+    pub conflicts: usize,
+    pub pending_in_flight: usize,
+    pub last_error: Option<String>,
+}
+
+impl ProcessReport {
+    fn fail(&mut self, status: ProcessStatus, error: impl Into<String>) {
+        self.status = status;
+        self.last_error = Some(error.into());
+    }
+
+    fn mark_updating(&mut self) {
+        // A registry change stops new work but must not mask a pending check failure.
+        if matches!(
+            self.status,
+            ProcessStatus::NotChecked | ProcessStatus::Healthy
+        ) {
+            self.status = ProcessStatus::Updating;
+        }
+    }
+
+    fn apply_batch(&mut self, outcome: BatchOutcome, delta: BatchReportDelta) {
+        self.submitted += delta.submitted;
+        self.skipped += delta.skipped;
+        self.conflicts += delta.conflicts;
+        self.transactions.rejected += delta.rejected;
+        self.transactions.policy_rejected += delta.policy_rejected;
+        self.transactions.ambiguous += delta.ambiguous;
+        self.ssri_failures.merge(&delta.ssri_failures);
+        if outcome == BatchOutcome::CancelledForUpdate {
+            self.mark_updating();
+            if self.last_error.is_none() {
+                self.last_error = delta.last_error;
+            }
+            return;
+        }
+        if let Some(error) = delta.last_error {
+            // A conflict or an isolated skipped chunk can coexist with a working Process.
+            if delta.conflicts > 0 || delta.submitted > 0 || outcome == BatchOutcome::SkippedNone {
+                self.last_error.get_or_insert(error);
+                return;
+            }
+            let status = match outcome {
+                BatchOutcome::Quarantined => ProcessStatus::Quarantined,
+                BatchOutcome::Unfunded => ProcessStatus::Unfunded,
+                BatchOutcome::SsriFailed => ProcessStatus::SsriFailed,
+                _ => ProcessStatus::BatchFailed,
+            };
+            self.fail(status, error);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub scanned: usize,
     pub skipped: usize,
     pub submitted: usize,
     pub conflicts: usize,
-    /// Indexer live-set fetch succeeded (zero cells still counts as success).
+    /// Scan infrastructure succeeded. Readiness also requires healthy workers.
     pub scan_ok: bool,
-    /// Last scan/submit error on this tick, if any.
+    /// One diagnostic for this tick, prioritizing global and unhealthy worker errors.
     pub last_error: Option<String>,
     /// Assembly windows dispatched this tick.
     pub isolate_windows: usize,
+    /// All workers after applying queued registration changes, keyed by Process identity.
+    pub processes: BTreeMap<[u8; 32], ProcessReport>,
 }
 
 pub trait Clock {
@@ -398,7 +497,40 @@ where
 
     pub fn tick(&mut self) -> TickReport {
         tracing::info!(target: LOG_TARGET, event = "tick.start");
-        let report = self.tick_inner();
+        self.drain_worker_commands();
+        let mut report = TickReport::default();
+        for hash in self.workers.hashes() {
+            report.processes.insert(hash, ProcessReport::default());
+        }
+        self.tick_inner(&mut report);
+        // Publish one complete snapshot, including occupancy on early RPC failure.
+        for (hash, process) in &mut report.processes {
+            if let Some(worker) = self.workers.get(hash) {
+                worker.with_state(|state| {
+                    let pending = &state.submit.pending;
+                    process.pending_in_flight = pending.len();
+                    process.transactions.oldest_pending =
+                        pending.values().map(|tx| tx.submitted_at).min();
+                    process.transactions.confirming =
+                        pending.values().filter(|tx| tx.currently_committed).count();
+                });
+                if !worker.is_running() {
+                    process.fail(ProcessStatus::WorkerUnavailable, "worker thread exited");
+                }
+            }
+            report.scanned += process.scanned;
+            report.skipped += process.skipped;
+            report.submitted += process.submitted;
+            report.conflicts += process.conflicts;
+        }
+        if report.last_error.is_none() {
+            report.last_error = report
+                .processes
+                .values()
+                .filter(|p| p.last_error.is_some())
+                .min_by_key(|p| p.status == ProcessStatus::Healthy)
+                .and_then(|p| p.last_error.clone());
+        }
         tracing::info!(
             target: LOG_TARGET,
             event = "tick.end",
@@ -407,22 +539,35 @@ where
             submitted = report.submitted,
             conflicts = report.conflicts,
             scan_ok = report.scan_ok,
+            processes = report.processes.len(),
+            unhealthy = report.processes.values().filter(|p| p.status != ProcessStatus::Healthy).count(),
             isolate_windows = report.isolate_windows,
         );
         report
     }
 
-    fn tick_inner(&mut self) -> TickReport {
-        self.drain_worker_commands();
-        let mut report = TickReport::default();
-        let tip = self.refresh_tip();
-        if tip.is_none() {
+    fn skip_for_update(&self, hash: [u8; 32], current: &mut ProcessReport) -> bool {
+        let Some(commands) = &self.worker_cmds else {
+            return false;
+        };
+        match commands.ensure_current(hash) {
+            Ok(()) => return false,
+            Err(BatchCancellation::RegistryUpdate) => current.mark_updating(),
+            Err(BatchCancellation::WorkerError(error)) => {
+                current.fail(ProcessStatus::WorkerUnavailable, error);
+            }
+        }
+        true
+    }
+
+    fn tick_inner(&mut self, report: &mut TickReport) {
+        let Some(tip) = self.refresh_tip() else {
             // Tip/RPC unavailable — fail closed for readiness even with no workers.
             report.scan_ok = false;
             report.last_error = Some("tip unavailable".into());
-            return report;
-        }
-        self.reconcile_pending(tip);
+            return;
+        };
+        self.reconcile_pending(tip, report);
         self.sync_pending_processes();
 
         let resolved = match self.refresh_cell_deps() {
@@ -437,7 +582,7 @@ where
                 report.last_error = Some(format!("code deps: {e}"));
                 self.clear_worker_tick_code();
                 self.tick_cell_deps.clear();
-                return report;
+                return;
             }
         };
         let code_key = execution_code_key(&resolved.type_id_outpoints);
@@ -466,14 +611,9 @@ where
         self.tick_cid_locks = cid_locks.into();
 
         // Engine tick: one Process at a time — new_context → batch → scan → handle → assemble.
-        let hashes = self.workers.hashes();
         report.scan_ok = true;
-        for hash in hashes {
-            if self
-                .worker_cmds
-                .as_ref()
-                .is_some_and(|cmds| cmds.has_update(hash))
-            {
+        for (&hash, current) in &mut report.processes {
+            if self.skip_for_update(hash, current) {
                 continue;
             }
             let Some(worker) = self.workers.get(&hash) else {
@@ -491,44 +631,66 @@ where
                     tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
                         process_type_hash = %hex_pref(&hash), %error);
                     report.scan_ok = false;
-                    report.last_error = Some(format!("Process resolution unavailable: {error}"));
+                    current.fail(
+                        ProcessStatus::ResolveFailed,
+                        format!("Process resolution unavailable: {error}"),
+                    );
                     continue;
                 }
                 result => {
                     tracing::warn!(target: LOG_TARGET, event = "process.resolve_miss",
-                        process_type_hash = %hex_pref(&hash), error = ?result.err());
+                        process_type_hash = %hex_pref(&hash), error = ?result.as_ref().err());
+                    let reason = match result {
+                        Err(error) => format!("Process resolution: {error}"),
+                        _ => "no usable live Process state or code".into(),
+                    };
+                    current.fail(ProcessStatus::ResolveFailed, reason);
                     continue;
                 }
             };
-            if !self.process_is_healthy(&process) {
+            if worker.with_state(|state| state.is_process_quarantined(&process)) {
+                current.fail(ProcessStatus::Quarantined, "Process quarantined (exit 41)");
                 continue;
             }
             if worker.with_state(|state| state.is_process_unfunded(&process)) {
+                current.fail(
+                    ProcessStatus::Unfunded,
+                    "Process has no fee headroom (exit 37)",
+                );
                 continue;
             }
 
             let context = match self.ssri.new_context(&process.binary) {
                 Ok(ctx) => ctx,
                 Err(error) => {
+                    current.ssri_failures.record(SsriStage::NewContext, &error);
                     tracing::warn!(target: LOG_TARGET, event = "ssri.new_context_failed",
                         process_type_hash = %hex_pref(&hash), %error);
-                    report.last_error = Some(format!("Process.new_context: {error}"));
+                    current.fail(
+                        ProcessStatus::SsriFailed,
+                        format!("Process.new_context: {error}"),
+                    );
                     continue;
                 }
             };
             let plan = match self.ssri.get_batch_plan(&process.binary) {
                 Ok(plan) => plan,
                 Err(error) => {
+                    current.ssri_failures.record(SsriStage::Batch, &error);
                     tracing::warn!(target: LOG_TARGET, event = "ssri.batch_failed",
                         process_type_hash = %hex_pref(&hash), %error);
-                    report.last_error = Some(format!("Process.batch: {error}"));
+                    current.fail(ProcessStatus::SsriFailed, format!("Process.batch: {error}"));
                     continue;
                 }
             };
             if let Err(error) = validate_batch_plan(&plan) {
+                current.ssri_failures.record_invalid_plan();
                 tracing::warn!(target: LOG_TARGET, event = "ssri.batch_invalid",
                     process_type_hash = %hex_pref(&hash), %error);
-                report.last_error = Some(format!("Process.batch invalid: {error}"));
+                current.fail(
+                    ProcessStatus::SsriFailed,
+                    format!("Process.batch invalid: {error}"),
+                );
                 continue;
             }
 
@@ -545,13 +707,13 @@ where
                 Ok(feed) => feed,
                 Err(RpcError::Unavailable(m)) => {
                     tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %m);
-                    report.last_error = Some(format!("scan unavailable: {m}"));
+                    current.fail(ProcessStatus::ScanFailed, format!("scan unavailable: {m}"));
                     report.scan_ok = false;
                     break;
                 }
                 Err(e) => {
                     tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %e);
-                    report.last_error = Some(format!("scan error: {e}"));
+                    current.fail(ProcessStatus::ScanFailed, format!("scan error: {e}"));
                     report.scan_ok = false;
                     break;
                 }
@@ -575,7 +737,7 @@ where
                             event = "scan.wrap_failed",
                             error = %e,
                         );
-                        report.last_error = Some(format!("scan wrap: {e}"));
+                        current.fail(ProcessStatus::ScanFailed, format!("scan wrap: {e}"));
                         report.scan_ok = false;
                         continue;
                     }
@@ -585,18 +747,22 @@ where
             worker.with_state_mut(|state| {
                 state.scan_cursor = feed.next_cursor.clone();
             });
-            report.scanned += feed.items.len();
+            // A successful empty scan is healthy. Preserve reconciliation failures.
+            if current.status == ProcessStatus::NotChecked {
+                current.status = ProcessStatus::Healthy;
+            }
+            current.scanned += feed.items.len();
 
             let mut items = feed.items;
             items.retain(|item| {
                 if !item.has_supported_user_lock() {
-                    report.skipped += 1;
+                    current.skipped += 1;
                     return false;
                 }
                 match item.belongs_to_process(&cid.code_hash, &process.type_hash) {
                     Ok(()) => true,
                     Err(_) => {
-                        report.skipped += 1;
+                        current.skipped += 1;
                         false
                     }
                 }
@@ -626,15 +792,14 @@ where
                 continue;
             }
             report.isolate_windows += 1;
-            self.dispatch_process_batch(hash, &process, items, plan, context, &mut report);
+            self.dispatch_process_batch(hash, &process, items, plan, context, current);
         }
 
-        self.wait_all_batches(&mut report);
+        self.wait_all_batches(report);
 
         self.tick_cell_deps.clear();
         self.clear_worker_tick_code();
         self.sync_pending_processes();
-        report
     }
 
     fn refresh_worker_process_code(&mut self) {
@@ -697,10 +862,9 @@ where
         self.refresh_tip_only()
     }
 
-    fn reconcile_pending(&mut self, tip: Option<u64>) {
+    fn reconcile_pending(&mut self, start_tip: u64, report: &mut TickReport) {
         let depth = self.config.confirmation_depth.max(1);
-        let worker_hashes: Vec<[u8; 32]> = self.workers.hashes();
-        for process_hash in worker_hashes {
+        for (&process_hash, current) in &mut report.processes {
             let hashes: Vec<Vec<u8>> = self
                 .workers
                 .get(&process_hash)
@@ -727,6 +891,10 @@ where
                             if let Ok(TxStatus::Committed { block_number, .. }) = status {
                                 if !pending.seen_committed {
                                     pending.seen_committed = true;
+                                    current
+                                        .transactions
+                                        .commit_times
+                                        .push(pending.submitted_at.elapsed());
                                     tracing::info!(
                                         target: LOG_TARGET,
                                         event = "pending.committed",
@@ -767,12 +935,14 @@ where
                                 .unwrap_or(false)
                         });
                         if seen_committed {
+                            current.transactions.reorged += 1;
                             tracing::info!(
                                 target: LOG_TARGET,
                                 event = "pending.reorg",
                                 tx_hash = %tx_hex,
                             );
                         } else {
+                            current.transactions.dropped += 1;
                             tracing::info!(
                                 target: LOG_TARGET,
                                 event = "pending.dropped",
@@ -791,31 +961,38 @@ where
                         block_number,
                         block_hash,
                     }) => {
-                        let start_tip = tip;
                         let Some(fresh_tip) = self.refresh_tip_only() else {
+                            current
+                                .fail(ProcessStatus::PendingUnavailable, "pending tip unavailable");
                             continue;
                         };
                         let Some(worker) = self.workers.get(&process_hash) else {
                             continue;
                         };
-                        if start_tip.map(|s| fresh_tip < s).unwrap_or(false) {
+                        if fresh_tip < start_tip {
+                            current.fail(
+                                ProcessStatus::PendingUnavailable,
+                                format!("pending tip rewound from {start_tip} to {fresh_tip}"),
+                            );
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 event = "pending.tip_rewind",
                                 tx_hash = %tx_hex,
-                                from = start_tip.unwrap_or(fresh_tip),
+                                from = start_tip,
                                 to = fresh_tip,
                                 block_number,
                             );
                             continue;
                         }
                         if fresh_tip < block_number {
-                            tracing::debug!(
+                            current.fail(
+                                ProcessStatus::PendingUnavailable,
+                                format!("pending commit at block {block_number} is above tip {fresh_tip}"),
+                            );
+                            tracing::warn!(
                                 target: LOG_TARGET,
-                                event = "pending.confirming",
+                                event = "pending.commit_above_tip",
                                 tx_hash = %tx_hex,
-                                confirmations = 0,
-                                depth,
                                 block_number,
                                 tip = fresh_tip,
                             );
@@ -824,11 +1001,19 @@ where
                         match self.rpc.get_block_hash(block_number) {
                             Ok(Some(canonical_hash)) if canonical_hash == block_hash => {}
                             Ok(_) => {
+                                current.fail(
+                                    ProcessStatus::PendingUnavailable,
+                                    "pending commit is not canonical",
+                                );
                                 tracing::warn!(target: LOG_TARGET, event = "pending.noncanonical",
                                     tx_hash = %tx_hex, block_number);
                                 continue;
                             }
                             Err(error) => {
+                                current.fail(
+                                    ProcessStatus::PendingUnavailable,
+                                    format!("pending block lookup: {error}"),
+                                );
                                 tracing::warn!(target: LOG_TARGET, event = "pending.block_lookup",
                                     tx_hash = %tx_hex, block_number, %error);
                                 continue;
@@ -842,7 +1027,12 @@ where
                                 // cells in the same or later ticks. Drop/reorg paths
                                 // (pending still present) clear in_flight; a deep reorg
                                 // after settle is an open choice (see PR).
-                                state.submit.pending.remove(&hash_bytes);
+                                if let Some(pending) = state.submit.pending.remove(&hash_bytes) {
+                                    current
+                                        .transactions
+                                        .confirmation_times
+                                        .push(pending.submitted_at.elapsed());
+                                }
                             } else if let Some(pending) = state.submit.pending.get_mut(&hash_bytes)
                             {
                                 pending.currently_committed = true;
@@ -880,6 +1070,10 @@ where
                         }
                     }
                     Err(e) => {
+                        current.fail(
+                            ProcessStatus::PendingUnavailable,
+                            format!("pending status: {e}"),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             event = "pending.status",
@@ -919,21 +1113,15 @@ where
         }
     }
 
-    fn process_is_healthy(&self, process: &ResolvedProcess) -> bool {
-        self.workers
-            .get(&process.type_hash)
-            .is_some_and(|worker| worker.with_state(|state| !state.is_process_quarantined(process)))
-    }
-
     fn wait_all_batches(&mut self, report: &mut TickReport) {
         loop {
             let mut progressed = false;
-            for hash in self.workers.hashes() {
-                let Some(worker) = self.workers.get(&hash) else {
+            for (hash, current) in &mut report.processes {
+                let Some(worker) = self.workers.get(hash) else {
                     continue;
                 };
                 if let Some(polled) = worker.try_poll_batch() {
-                    Self::apply_batch_report(report, &polled.delta);
+                    current.apply_batch(polled.outcome, polled.delta);
                     progressed = true;
                 }
             }
@@ -952,15 +1140,6 @@ where
         }
     }
 
-    fn apply_batch_report(report: &mut TickReport, delta: &BatchReportDelta) {
-        report.submitted += delta.submitted;
-        report.skipped += delta.skipped;
-        report.conflicts += delta.conflicts;
-        if delta.last_error.is_some() {
-            report.last_error = delta.last_error.clone();
-        }
-    }
-
     fn batch_code_key(&self, process: &ResolvedProcess) -> Vec<u8> {
         let mut key = self.execution_code_key.clone();
         if let Some(cell) = &process.code_cell {
@@ -976,18 +1155,14 @@ where
         batch: Vec<ScannedIntention>,
         plan: BatchPlan,
         initial_context: Vec<u8>,
-        report: &mut TickReport,
-    ) -> BatchOutcome {
-        let worker = match self.workers.get(&hash) {
-            Some(w) => w,
-            None => return BatchOutcome::Continue,
+        current: &mut ProcessReport,
+    ) {
+        let Some(worker) = self.workers.get(&hash) else {
+            current.fail(ProcessStatus::WorkerUnavailable, "worker missing");
+            return;
         };
-        if self
-            .worker_cmds
-            .as_ref()
-            .is_some_and(|cmds| cmds.has_update(hash))
-        {
-            return BatchOutcome::Continue;
+        if self.skip_for_update(hash, current) {
+            return;
         }
         let max_size = if self.config.max_assembled_tx_bytes == 0 {
             DEFAULT_MAX_ASSEMBLED_TX_BYTES
@@ -1005,13 +1180,15 @@ where
             initial_context,
             self.worker_cmds.clone(),
         ) {
-            Ok(()) => BatchOutcome::ProcessOccupied,
+            Ok(()) => {}
             Err(crate::workers::StartBatchError::AlreadyOutstanding) => {
-                BatchOutcome::ProcessOccupied
+                current.fail(ProcessStatus::WorkerUnavailable, "worker batch outstanding");
             }
             Err(crate::workers::StartBatchError::WorkerDead) => {
-                report.last_error = Some("worker dead: RunBatch send failed".into());
-                BatchOutcome::Continue
+                current.fail(
+                    ProcessStatus::WorkerUnavailable,
+                    "worker dead: RunBatch send failed",
+                );
             }
         }
     }
@@ -1179,6 +1356,52 @@ mod worker_cmd_tests {
     }
 
     #[test]
+    fn delete_queued_after_scan_preserves_a_pending_failure_at_dispatch() {
+        let cmds = Arc::new(WorkerCommands::default());
+        let rpc = Arc::new(EmptyRpc);
+        let ssri = Arc::new(NopSsri);
+        let worker = entry([0x11; 32], [0x22; 32]);
+        let hash = worker.identity_type_hash;
+        let pool = WorkerPool::from_entries(vec![worker], rpc.clone(), ssri.clone());
+        let digest = DigestLoop::with_workers(rpc, NopClock, ssri, cfg(), pool, Some(cmds.clone()));
+        let process = ResolvedProcess {
+            type_hash: hash,
+            live_cell: LiveCell {
+                out_point: Default::default(),
+                output: Default::default(),
+                data: vec![],
+            },
+            binary: vec![],
+            code_cell: None,
+        };
+        // Enter the post-scan guard directly so the test never races a registry thread.
+        assert!(cmds.enqueue(WorkerCommand::delete(hash)));
+        let dispatch = |report: &mut ProcessReport| {
+            digest.dispatch_process_batch(
+                hash,
+                &process,
+                vec![],
+                NopSsri.get_batch_plan(&[]).unwrap(),
+                vec![],
+                report,
+            );
+        };
+        let mut healthy = ProcessReport {
+            status: ProcessStatus::Healthy,
+            ..Default::default()
+        };
+        dispatch(&mut healthy);
+        assert_eq!(healthy.status, ProcessStatus::Updating);
+
+        let mut failed = ProcessReport::default();
+        failed.fail(ProcessStatus::PendingUnavailable, "pending tip rewound");
+        dispatch(&mut failed);
+        assert_eq!(failed.status, ProcessStatus::PendingUnavailable);
+        assert_eq!(failed.last_error.as_deref(), Some("pending tip rewound"));
+        assert!(!digest.workers().get(&hash).unwrap().batch_outstanding());
+    }
+
+    #[test]
     fn worker_command_delete_deferred_while_in_flight() {
         let cmds = Arc::new(WorkerCommands::default());
         let e = entry([0x33; 32], [0x44; 32]);
@@ -1190,6 +1413,7 @@ mod worker_cmd_tests {
             w.submit.pending.insert(
                 vec![0x01],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,

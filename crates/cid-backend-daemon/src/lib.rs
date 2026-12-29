@@ -2,11 +2,15 @@
 //! optional health/metrics HTTP. Business rules stay in `cid-backend-core`.
 //! The daemon is keyless (no signing, no dotenv).
 
+pub mod activity;
+pub mod backlog;
 pub mod ckb_rpc;
 pub mod config;
 pub mod logging;
+pub mod metrics;
 pub mod observe;
 pub mod registry_api;
+pub mod rpc_metrics;
 
 pub use ckb_rpc::CkbRpc;
 pub use config::{

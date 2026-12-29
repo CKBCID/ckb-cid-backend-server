@@ -26,8 +26,9 @@ pub use code_deps::{
     PROCESS_CODE_LABEL,
 };
 pub use digest_loop::{
-    Clock, DigestLoop, LoopConfig, LoopState, NopClock, RealClock, TickReport, WorkerCommand,
-    WorkerCommands, DEFAULT_CONFIRMATION_DEPTH, DEFAULT_MAX_ASSEMBLED_TX_BYTES,
+    Clock, DigestLoop, LoopConfig, LoopState, NopClock, ProcessReport, ProcessStatus, RealClock,
+    TickReport, TransactionReport, WorkerCommand, WorkerCommands, DEFAULT_CONFIRMATION_DEPTH,
+    DEFAULT_MAX_ASSEMBLED_TX_BYTES,
 };
 pub use fee::{
     allocate_refund_fee_cuts, cell_occupied_capacity, fee_covers_shortfalls, fee_for_size,
@@ -50,8 +51,8 @@ pub use registry::{
 };
 pub use rpc::{out_point_key, script_hash32, LiveCell, Rpc, RpcError, TxStatus};
 pub use scan::{
-    bucket_by_process_type_hash, decode_cells, scan_intentions, scan_intentions_for_process,
-    scan_intentions_multi, IntentionFeed, ScannedIntention,
+    bucket_by_process_type_hash, decode_cells, scan_backlog, scan_intentions,
+    scan_intentions_for_process, scan_intentions_multi, IntentionFeed, ScannedIntention,
 };
 pub use ssri::{
     draft_cell_deps_for_batch, draft_cells_for_feed, map_executor_error, EmbeddedSsri, SsriError,

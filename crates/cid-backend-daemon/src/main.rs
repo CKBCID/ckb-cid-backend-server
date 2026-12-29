@@ -1,6 +1,7 @@
 use cid_backend_core::digest_loop::{DigestLoop, NopClock, WorkerCommands};
 use cid_backend_core::ssri::EmbeddedSsri;
 use cid_backend_core::{ProcessRegistry, WorkerPool};
+use cid_backend_daemon::backlog::BacklogSampler;
 use cid_backend_daemon::observe::{spawn_health, DaemonStats};
 use cid_backend_daemon::registry_api::{spawn_registry_api, RegistryApiState};
 use cid_backend_daemon::{
@@ -60,12 +61,16 @@ fn main() {
         registry_path = %config.registry_path.display(),
         registry_max_entries = config.registry_max_entries,
     );
-    let stats = Arc::new(DaemonStats::new());
+    let stats = Arc::new(DaemonStats::with_timing(
+        config.poll_interval,
+        config.tick_timeout,
+    ));
     if let Some(addr) = config.health_bind {
         match spawn_health(addr, stats.clone()) {
             Ok(h) => tracing::info!(
                 target: "cid_backend",
                 event = "health.listen",
+                tick_timeout_secs = config.tick_timeout.as_secs(),
                 bind = %h.local_addr,
             ),
             Err(e) => {
@@ -101,7 +106,7 @@ fn main() {
 
     let worker_cmds = Arc::new(WorkerCommands::default());
 
-    let rpc = Arc::new(CkbRpc::from_config(&config));
+    let rpc = Arc::new(CkbRpc::from_config(&config).with_metrics(stats.rpc_metrics()));
     if config.validate_genesis {
         let expected = config
             .genesis_hash
@@ -180,20 +185,20 @@ fn main() {
         }
     }
 
+    let mut sampler = config.health_bind.map(|_| {
+        BacklogSampler::new(cid_backend_core::CidLockIdentity::new(
+            config.cid_lock_code_hash,
+            config.hash_type,
+        ))
+    });
     let loop_config = config.to_loop_config();
     let poll = config.poll_interval;
     let mut digest =
         DigestLoop::with_workers(rpc, NopClock, ssri, loop_config, workers, Some(worker_cmds));
     loop {
         let report = digest.tick();
-        let pending = digest
-            .workers()
-            .hashes()
-            .iter()
-            .filter_map(|h| digest.workers().get(h))
-            .map(|w| w.with_state(|s| s.submit.pending.len()))
-            .sum();
-        stats.observe(&report, pending);
+        let backlog = sampler.as_mut().and_then(|s| s.poll(digest.workers()));
+        stats.observe_with_backlog(&report, backlog);
         std::thread::sleep(poll);
     }
 }

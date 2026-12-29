@@ -70,6 +70,9 @@ mod tests {
             .any(|c| c.out_point == proc.out_point));
 
         let retried = loop_.tick();
+        let tx = &retried.processes[&hash].transactions;
+        assert_eq!((tx.dropped, tx.reorged), (0, 1));
+        assert!(tx.commit_times.is_empty() && tx.confirmation_times.is_empty());
         assert_eq!(retried.submitted, 1, "reorg of confirming tx must retry");
         assert_eq!(loop_.rpc().submitted().len(), 2);
         assert!(loop_

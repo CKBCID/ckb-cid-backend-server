@@ -12,6 +12,30 @@ mod tests {
     use crate::scripted_ssri::ScriptedSsri;
 
     #[test]
+    fn retryable_fee_policy_rejection_is_distinct_from_conflicts_and_permanent_rejects() {
+        for dry_run in [true, false] {
+            let rpc = FakeRpc::new();
+            let hash = script_hash32(&process_type_script(4));
+            rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
+            rpc.insert_cell(process_cell(4, 200_0000_0000, vec![]));
+            rpc.reject_fee_rate_once_at_input_count(2, dry_run);
+            let mut digest = loop_with_resolver(
+                rpc,
+                ScriptedSsri::mimic((1, 4)),
+                crate::helpers::default_loop_config(),
+                4,
+            );
+            let first = digest.tick();
+            let tx = &first.processes[&hash].transactions;
+            assert_eq!((tx.policy_rejected, tx.rejected, tx.ambiguous), (1, 0, 0));
+            assert_eq!((first.submitted, first.conflicts), (0, 0));
+            let retry = digest.tick();
+            assert_eq!(retry.submitted, 1);
+            assert_eq!(retry.processes[&hash].transactions.policy_rejected, 0);
+        }
+    }
+
+    #[test]
     fn conflict_then_retry_next_tick_succeeds() {
         let rpc = FakeRpc::new();
         let ts = process_type_script(4);

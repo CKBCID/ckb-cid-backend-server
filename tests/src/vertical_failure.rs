@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use cid_backend_core::digest_loop::LoopConfig;
+    use cid_backend_core::digest_loop::{LoopConfig, ProcessReport, ProcessStatus};
     use cid_backend_core::rpc::{out_point_key, script_hash32, LiveCell};
     use ckb_types::core::ScriptHashType;
     use ckb_types::prelude::Entity;
@@ -9,7 +9,8 @@ mod tests {
     use crate::fake_rpc::FakeRpc;
     use crate::helpers::{
         cid_lock_args, distinct_intention_cell, intention_cell, live_cell, lock_script,
-        loop_with_resolver, out_point, process_cell, process_type_script, CID_CODE,
+        loop_with_resolver, out_point, process_cell, process_type_hash, process_type_script,
+        register_fixture, CID_CODE,
     };
     use crate::scripted_ssri::ScriptedSsri;
 
@@ -28,18 +29,266 @@ mod tests {
     }
 
     #[test]
-    fn process_resolution_unavailable_fails_readiness_but_missing_state_does_not() {
+    fn missing_state_fails_process_health_even_when_scan_infrastructure_recovers() {
         let rpc = FakeRpc::new();
+        let hash = process_type_hash(26);
         rpc.fail_type_script_queries();
         let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 26);
         let failed = loop_.tick();
         assert!(!failed.scan_ok);
+        assert_eq!(failed.processes[&hash].status, ProcessStatus::ResolveFailed);
         assert!(failed
             .last_error
             .unwrap()
             .contains("Process resolution unavailable"));
         loop_.rpc().restore_type_script_queries();
-        assert!(loop_.tick().scan_ok);
+        let missing = loop_.tick();
+        assert!(missing.scan_ok);
+        assert_eq!(
+            missing.processes[&hash].status,
+            ProcessStatus::ResolveFailed
+        );
+        assert!(missing.processes[&hash].last_error.is_some());
+        assert_eq!(missing.last_error, missing.processes[&hash].last_error);
+    }
+
+    fn chain_with_one_intention() -> (FakeRpc, [u8; 32], LiveCell) {
+        let rpc = FakeRpc::new();
+        let hash = process_type_hash(1);
+        let state = process_cell(1, 200_0000_0000, vec![]);
+        rpc.insert_cell(state.clone());
+        rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
+        (rpc, hash, state)
+    }
+
+    #[test]
+    fn process_reports_track_independent_progress_recovery_and_removal() {
+        let (rpc, active, _) = chain_with_one_intention();
+        let missing = process_type_hash(2);
+        rpc.inject_conflict_once();
+        let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 1);
+        register_fixture(&mut loop_, 2);
+
+        let contention = loop_.tick();
+        assert_eq!(contention.processes[&active].status, ProcessStatus::Healthy);
+        assert_eq!(contention.processes[&active].conflicts, 1);
+        assert_eq!(contention.processes[&missing].conflicts, 0);
+        assert_eq!(contention.conflicts, 1);
+        assert_eq!(
+            contention.last_error,
+            contention.processes[&missing].last_error
+        );
+
+        let mixed = loop_.tick();
+        assert_eq!(mixed.processes.len(), 2);
+        let good = &mixed.processes[&active];
+        assert_eq!(good.status, ProcessStatus::Healthy);
+        assert!(good.last_error.is_none());
+        assert_eq!(good.scanned, 1);
+        assert_eq!(good.submitted, 1);
+        assert_eq!(good.pending_in_flight, 1);
+        assert_eq!(good.conflicts, 0);
+        let bad = &mixed.processes[&missing];
+        assert_eq!(bad.status, ProcessStatus::ResolveFailed);
+        assert_eq!(bad.scanned, 0);
+        assert_eq!(bad.submitted, 0);
+        assert_eq!(bad.pending_in_flight, 0);
+        assert_eq!((mixed.scanned, mixed.submitted), (1, 1));
+
+        loop_
+            .rpc()
+            .insert_cell(process_cell(2, 200_0000_0000, vec![]));
+        let idle = loop_.tick();
+        assert!(idle.scan_ok);
+        assert!(idle.last_error.is_none());
+        assert_eq!(idle.processes.len(), 2);
+        let healthy_idle = ProcessReport {
+            status: ProcessStatus::Healthy,
+            ..ProcessReport::default()
+        };
+        assert_eq!(idle.processes[&missing], healthy_idle);
+        let settled = &idle.processes[&active].transactions;
+        assert_eq!(settled.commit_times.len(), 1);
+        assert_eq!(settled.confirmation_times.len(), 1);
+        assert_eq!(
+            idle.processes[&active],
+            ProcessReport {
+                transactions: settled.clone(),
+                ..healthy_idle
+            }
+        );
+
+        assert!(loop_.unregister_process(&missing).unwrap());
+        assert_eq!(
+            loop_.tick().processes.into_keys().collect::<Vec<_>>(),
+            [active]
+        );
+    }
+
+    #[test]
+    fn pending_health_tracks_status_and_tip_failures_without_losing_occupancy() {
+        let (rpc, hash, _) = chain_with_one_intention();
+        rpc.defer_commit();
+        let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 1);
+        assert_eq!(loop_.tick().processes[&hash].pending_in_flight, 1);
+
+        loop_.rpc().fail_status_queries();
+        let failed = loop_.tick();
+        assert!(failed.scan_ok);
+        let worker = &failed.processes[&hash];
+        assert_eq!(worker.status, ProcessStatus::PendingUnavailable);
+        assert!(worker
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("pending status"));
+        assert_eq!(worker.pending_in_flight, 1);
+
+        loop_.rpc().restore_status_queries();
+        let recovered = loop_.tick();
+        assert_eq!(recovered.processes[&hash].status, ProcessStatus::Healthy);
+        assert!(recovered.last_error.is_none());
+        assert_eq!(recovered.processes[&hash].pending_in_flight, 1);
+
+        loop_.rpc().fail_tip_queries();
+        let down = loop_.tick();
+        assert!(!down.scan_ok);
+        assert_eq!(down.processes[&hash].status, ProcessStatus::NotChecked);
+        assert_eq!(down.processes[&hash].pending_in_flight, 1);
+        loop_.rpc().restore_tip_queries();
+        loop_
+            .rpc()
+            .commit_pending(&loop_.rpc().submitted()[0].hash());
+        let settled = loop_.tick();
+        assert_eq!(settled.processes[&hash].status, ProcessStatus::Healthy);
+        assert_eq!(settled.processes[&hash].pending_in_flight, 0);
+        assert_eq!(loop_.rpc().submit_attempts(), 1);
+    }
+
+    #[test]
+    fn ssri_failures_before_and_after_scan_affect_process_health() {
+        for (ssri, scanned, stage, reason) in [
+            (ScriptedSsri::unusable(), 0, "new_context", "unusable"),
+            (
+                ScriptedSsri::incompatible(32),
+                1,
+                "assemble",
+                "incompatible",
+            ),
+        ] {
+            let (rpc, hash, _) = chain_with_one_intention();
+            let mut loop_ = loop_with_resolver(rpc, ssri, cfg(), 1);
+            let tick = loop_.tick();
+            let worker = &tick.processes[&hash];
+            assert!(tick.scan_ok);
+            assert_eq!(worker.status, ProcessStatus::SsriFailed);
+            assert_eq!(
+                worker.ssri_failures.iter().collect::<Vec<_>>(),
+                [(stage, reason, 1)]
+            );
+            assert!(worker.last_error.is_some());
+            assert_eq!(
+                (worker.scanned, worker.skipped, worker.submitted),
+                (scanned, scanned, 0)
+            );
+            assert_eq!((tick.scanned, tick.skipped), (scanned, scanned));
+        }
+    }
+
+    #[test]
+    fn failed_handle_is_counted_once_and_only_blocks_readiness_if_all_fail() {
+        for partial in [false, true] {
+            let (rpc, hash, _) = chain_with_one_intention();
+            if partial {
+                rpc.insert_cell(distinct_intention_cell(2, hash, 100_0000_0000));
+            }
+            let ssri = ScriptedSsri::mimic((1, 2)).with_failed_handle(out_point(1, 0));
+            let mut loop_ = loop_with_resolver(rpc, ssri, cfg(), 1);
+            let tick = loop_.tick();
+            let worker = &tick.processes[&hash];
+            assert_eq!(
+                worker.ssri_failures.iter().collect::<Vec<_>>(),
+                [("handle", "unusable", 1)]
+            );
+            assert_eq!(worker.skipped, 1);
+            assert_eq!(tick.skipped, 1);
+            assert_eq!(worker.submitted, usize::from(partial));
+            assert!(worker
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("scripted handle failure"));
+            assert_eq!(
+                worker.status,
+                if partial {
+                    ProcessStatus::Healthy
+                } else {
+                    ProcessStatus::SsriFailed
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn exit_41_marks_current_and_subsequent_ticks_until_state_replacement() {
+        let (rpc, hash, mut state) = chain_with_one_intention();
+        let ssri = ScriptedSsri::mimic((1, 4)).with_intention_error(state.out_point.clone(), 41);
+        let mut loop_ = loop_with_resolver(rpc, ssri, cfg(), 1);
+        for scanned in [1, 0] {
+            let tick = loop_.tick();
+            let worker = &tick.processes[&hash];
+            assert_eq!(worker.status, ProcessStatus::Quarantined);
+            let failures = worker.ssri_failures.iter().collect::<Vec<_>>();
+            if scanned == 1 {
+                assert_eq!(failures, [("assemble", "exit_41", 1)]);
+            } else {
+                assert!(
+                    failures.is_empty(),
+                    "cached quarantine did not run the guest"
+                );
+            }
+            assert!(worker.last_error.as_deref().unwrap().contains("exit 41"));
+            assert_eq!((worker.scanned, worker.submitted), (scanned, 0));
+        }
+        loop_.rpc().consume(&state.out_point);
+        state.out_point = out_point(0x51, 1);
+        loop_.rpc().insert_cell(state);
+        let recovered = loop_.tick();
+        assert_eq!(recovered.processes[&hash].status, ProcessStatus::Healthy);
+        assert_eq!(recovered.processes[&hash].submitted, 1);
+        assert!(recovered.last_error.is_none());
+    }
+
+    #[test]
+    fn lost_acknowledgement_keeps_the_same_timer_until_canonical_settlement() {
+        let (rpc, hash, _) = chain_with_one_intention();
+        rpc.defer_commit();
+        rpc.lose_next_submit_response();
+        let mut digest = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 1);
+        let first = digest.tick();
+        assert_eq!(first.submitted, 0);
+        let attempt = &first.processes[&hash].transactions;
+        assert_eq!(attempt.ambiguous, 1);
+        let sent = attempt.oldest_pending.unwrap();
+
+        let next = digest.tick();
+        let pending = &next.processes[&hash].transactions;
+        assert_eq!(pending.oldest_pending, Some(sent));
+        assert_eq!((pending.ambiguous, pending.dropped), (0, 0));
+        assert!(pending.commit_times.is_empty() && pending.confirmation_times.is_empty());
+
+        digest
+            .rpc()
+            .commit_pending(&digest.rpc().submitted()[0].hash());
+        let elapsed_before_poll = sent.elapsed();
+        let settled = digest.tick();
+        let tx = &settled.processes[&hash].transactions;
+        assert_eq!(tx.commit_times.len(), 1);
+        assert_eq!(tx.confirmation_times.len(), 1);
+        assert!(tx.commit_times[0] >= elapsed_before_poll);
+        assert!(tx.confirmation_times[0] >= tx.commit_times[0]);
+        assert!(tx.oldest_pending.is_none());
+        assert_eq!(digest.rpc().submit_attempts(), 1);
     }
 
     #[test]
@@ -57,6 +306,8 @@ mod tests {
         let first = loop_.tick();
         assert_eq!(first.submitted, 0);
         assert_eq!(first.conflicts, 0);
+        assert_eq!(first.processes[&hash].transactions.ambiguous, 1);
+        assert!(first.processes[&hash].transactions.oldest_pending.is_some());
         let submit = loop_.state().submit.unwrap();
         let key = out_point_key(&intent.out_point);
         assert!(submit.in_flight.contains(&key));
@@ -71,39 +322,34 @@ mod tests {
 
         let second = loop_.tick();
         assert_eq!(second.submitted, 1, "transient Unavailable must retry");
+        assert_eq!(second.processes[&hash].transactions.ambiguous, 0);
+        assert_eq!(second.processes[&hash].transactions.dropped, 1);
         let submitted = loop_.rpc().submitted();
         assert_eq!(submitted.len(), 1);
         assert_eq!(submitted[0].hash().as_slice(), unacknowledged);
     }
 
     #[test]
-    fn dry_run_reject_prevents_send_transaction() {
-        let rpc = FakeRpc::new();
-        let ts = process_type_script(28);
-        let hash = script_hash32(&ts);
-        let intent = intention_cell(1, hash, 100_0000_0000);
-        let proc = process_cell(28, 200_0000_0000, vec![0x7f, b'E', b'L', b'F', 28]);
-        rpc.insert_cell(intent.clone());
-        rpc.insert_cell(proc.clone());
-        rpc.inject_dry_run_reject_once();
-        let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 28);
-
-        let first = loop_.tick();
-        assert_eq!(first.submitted, 0);
-        assert_eq!(loop_.rpc().submit_attempts(), 0);
-        assert_eq!(loop_.rpc().dry_run_attempts(), 1);
-        assert!(loop_
-            .rpc()
-            .live_cells()
-            .iter()
-            .any(|c| c.out_point == intent.out_point));
-
-        let second = loop_.tick();
-        assert_eq!(
-            second.submitted, 0,
-            "combo blacklisted after dry-run reject"
-        );
-        assert_eq!(loop_.rpc().submit_attempts(), 0);
+    fn permanent_rejection_is_counted_once_at_either_gate_and_never_on_cache_hit() {
+        for dry_run in [true, false] {
+            let (rpc, hash, _) = chain_with_one_intention();
+            if dry_run {
+                rpc.inject_dry_run_reject_once();
+            } else {
+                rpc.inject_reject_once();
+            }
+            let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 4)), cfg(), 1);
+            let first = loop_.tick();
+            assert_eq!(first.submitted, 0);
+            assert_eq!(first.processes[&hash].status, ProcessStatus::BatchFailed);
+            assert_eq!(first.processes[&hash].transactions.rejected, 1);
+            assert!(loop_.rpc().has_cell(&out_point(1, 0)));
+            let second = loop_.tick();
+            assert_eq!(second.submitted, 0);
+            assert_eq!(second.processes[&hash].transactions.rejected, 0);
+            assert_eq!(loop_.rpc().dry_run_attempts(), 1);
+            assert_eq!(loop_.rpc().submit_attempts(), usize::from(!dry_run));
+        }
     }
 
     #[test]

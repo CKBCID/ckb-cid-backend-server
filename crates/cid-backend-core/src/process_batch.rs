@@ -11,11 +11,12 @@ use crate::rpc::{LiveCell, Rpc, RpcError};
 use crate::scan::ScannedIntention;
 use crate::ssri::{
     draft_cell_deps_for_batch, draft_cells_for_feed, handle_intentions, intention_draft_cell,
-    SsriError, SsriHost, PROCESS_LOCK_ARGS_INVALID, STATE_CAPACITY_INSUFFICIENT,
+    SsriError, SsriFailures, SsriHost, SsriStage, PROCESS_LOCK_ARGS_INVALID,
+    STATE_CAPACITY_INSUFFICIENT,
 };
 use crate::submit::{dry_run_gate, submit_execution, transaction_fingerprint, DryRunGate};
 use crate::type_id::TYPE_ID_CODE_HASH;
-use crate::worker_commands::{Submission, WorkerCommands};
+use crate::worker_commands::{BatchCancellation, Submission, WorkerCommands};
 use crate::workers::ProcessWorkerState;
 use cid_intention_filter::BatchPlan;
 use cid_process_executor::AssembledTx;
@@ -48,10 +49,15 @@ pub enum BatchOutcome {
     SubmittedProcess,
     Submitted,
     Continue,
+    /// A queued registration or deletion prevented submission.
+    CancelledForUpdate,
     ProcessOccupied,
     /// Leave cells live and advance without caching a verdict.
     RetryLater,
     RpcUnavailable,
+    Quarantined,
+    Unfunded,
+    SsriFailed,
     /// Assemble returned none — skip this round without error.
     SkippedNone,
 }
@@ -61,6 +67,13 @@ pub struct BatchReportDelta {
     pub submitted: usize,
     pub skipped: usize,
     pub conflicts: usize,
+    /// Newly observed permanent dry-run and submission rejections.
+    pub rejected: usize,
+    /// Temporary pool policy failures, e.g. minimum fee changes.
+    pub policy_rejected: usize,
+    /// Sends with unknown admission, tracked under the local transaction hash.
+    pub ambiguous: usize,
+    pub ssri_failures: SsriFailures,
     pub last_error: Option<String>,
 }
 
@@ -88,27 +101,44 @@ struct BatchLease<'a> {
 }
 
 impl BatchLease<'_> {
-    fn epoch_changed(&self) -> bool {
-        self.epoch.load(Ordering::SeqCst) != self.job_epoch
-    }
-
-    fn cancelled(&self) -> bool {
-        self.epoch_changed() || self.commands.is_some_and(|cmds| cmds.has_update(self.hash))
-    }
-
-    fn begin_submission(&self) -> Result<Option<Submission<'_>>, ()> {
-        if self.epoch_changed() {
-            return Err(());
+    fn check_epoch(&self) -> Result<(), BatchCancellation> {
+        if self.epoch.load(Ordering::SeqCst) != self.job_epoch {
+            return Err(BatchCancellation::WorkerError(
+                "worker: RunBatch cancelled (stale epoch)",
+            ));
         }
+        Ok(())
+    }
+
+    fn ensure_current(&self) -> Result<(), BatchCancellation> {
+        self.check_epoch()?;
+        if let Some(commands) = self.commands {
+            commands.ensure_current(self.hash)?;
+        }
+        Ok(())
+    }
+
+    fn begin_submission(&self) -> Result<Option<Submission<'_>>, BatchCancellation> {
+        self.check_epoch()?;
         self.commands
-            .map(|cmds| cmds.begin_submission(self.hash).ok_or(()))
+            .map(|cmds| cmds.begin_submission(self.hash))
             .transpose()
     }
 }
 
-fn mark_cancelled(report: &mut BatchReportDelta, skipped: usize) {
+fn mark_cancelled(
+    report: &mut BatchReportDelta,
+    skipped: usize,
+    reason: BatchCancellation,
+) -> BatchOutcome {
     report.skipped += skipped;
-    report.last_error = Some("worker: RunBatch cancelled".into());
+    match reason {
+        BatchCancellation::RegistryUpdate => BatchOutcome::CancelledForUpdate,
+        BatchCancellation::WorkerError(error) => {
+            report.last_error = Some(error.into());
+            BatchOutcome::Continue
+        }
+    }
 }
 
 pub(crate) fn run_process_batch<R, S>(
@@ -138,8 +168,9 @@ where
     {
         let worker = state.lock().expect("process worker state");
         if worker.is_process_quarantined(process) {
+            report.last_error = Some("Process quarantined (exit 41)".into());
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Quarantined, report);
         }
         if worker.submit.pending_occupies(&process.live_cell.out_point) {
             tracing::warn!(
@@ -152,9 +183,8 @@ where
         }
     }
 
-    if lease.cancelled() {
-        mark_cancelled(&mut report, batch.len());
-        return (BatchOutcome::Continue, report);
+    if let Err(reason) = lease.ensure_current() {
+        return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
     let cell_deps = draft_cell_deps_for_batch(process, params.tick_cell_deps);
@@ -187,6 +217,7 @@ where
         params.initial_context.clone(),
         batch,
         params.plan.handle_size,
+        &mut report.ssri_failures,
     ) {
         Ok(feed) => feed,
         Err(SsriError::ContextTooLarge) => {
@@ -199,7 +230,7 @@ where
             );
             report.last_error = Some("Process context exceeds argv budget".into());
             report.skipped += batch.len();
-            return (BatchOutcome::SkippedNone, report);
+            return (BatchOutcome::SsriFailed, report);
         }
         Err(error) => {
             // Only preflight failures reach here; a failed handle call is
@@ -208,26 +239,34 @@ where
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.handle: {error}"));
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::SsriFailed, report);
         }
     };
 
+    report.last_error = feed.last_error.map(|e| format!("Process.handle: {e}"));
     // Grill 8.10: every handle call was skipped → end the round, no assemble.
     if !feed.any_handled {
         tracing::info!(target: LOG_TARGET, event = "ssri.handle_all_skipped",
             process_type_hash = %hex_pref(&hash), fed = batch.len());
         report.skipped += batch.len();
-        return (BatchOutcome::SkippedNone, report);
+        let outcome = if report.last_error.is_some() {
+            BatchOutcome::SsriFailed
+        } else {
+            BatchOutcome::SkippedNone
+        };
+        return (outcome, report);
     }
     let context = feed.context;
 
-    if lease.cancelled() {
-        mark_cancelled(&mut report, batch.len());
-        return (BatchOutcome::Continue, report);
+    if let Err(reason) = lease.ensure_current() {
+        return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
     let cells = draft_cells_for_feed(batch, process);
-    let assembled = match ssri.assemble_live(rpc.clone(), &process.binary, &context, &cells, tip) {
+    let assembled = match ssri
+        .assemble_live(rpc.clone(), &process.binary, &context, &cells, tip)
+        .inspect_err(|error| report.ssri_failures.record(SsriStage::Assemble, error))
+    {
         Ok(None) => {
             tracing::info!(target: LOG_TARGET, event = "assemble.none",
                 process_type_hash = %hex_pref(&hash), fed = batch.len());
@@ -238,7 +277,7 @@ where
         Err(SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID)) => {
             mark_process_unhealthy(hash, process, state, &mut report);
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Quarantined, report);
         }
         Err(SsriError::Incompatible(STATE_CAPACITY_INSUFFICIENT))
             if can_pause_on_exit_37(process) =>
@@ -252,14 +291,14 @@ where
                 .mark_process_unfunded(process);
             report.last_error = Some("Process assembly failed (exit 37: no fee headroom)".into());
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::Unfunded, report);
         }
         Err(error) => {
             tracing::warn!(target: LOG_TARGET, event = "assemble.batch_failed",
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.assemble: {error}"));
             report.skipped += batch.len();
-            return (BatchOutcome::Continue, report);
+            return (BatchOutcome::SsriFailed, report);
         }
     };
 
@@ -297,6 +336,7 @@ where
             return (BatchOutcome::Continue, report);
         }
         Err(PreparationError::UnsafeFunding) => {
+            report.last_error = Some("unsafe guest funding input".into());
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
@@ -310,6 +350,10 @@ where
     if let Some(outcome) =
         submit_digest(rpc.as_ref(), &params, &lease, batch, &skeleton, &mut report)
     {
+        // Unsuccessful rounds already count the entire batch.
+        if report.submitted > 0 {
+            report.skipped += feed.skipped;
+        }
         return (outcome, report);
     }
     report.skipped += batch.len();
@@ -346,6 +390,7 @@ fn submit_digest<R: Rpc>(
     {
         let worker = state.lock().expect("process worker state");
         if worker.submit.rejected_combos.contains(&fp) {
+            report.last_error = Some("previously rejected transaction".into());
             return None;
         }
     }
@@ -361,6 +406,7 @@ fn submit_digest<R: Rpc>(
         DryRunGate::Rejected(m) => {
             let mut worker = state.lock().expect("process worker state");
             worker.submit.rejected_combos.insert(fp);
+            report.rejected += 1;
             report.last_error = Some(format!("dry-run rejected: {m}"));
             return None;
         }
@@ -370,6 +416,7 @@ fn submit_digest<R: Rpc>(
             return None;
         }
         DryRunGate::Skip(RpcError::PoolPolicyRejected(m)) => {
+            report.policy_rejected += 1;
             report.last_error = Some(format!("dry-run pool policy rejected: {m}"));
             return None;
         }
@@ -382,9 +429,9 @@ fn submit_digest<R: Rpc>(
     }
 
     let mut worker = state.lock().expect("process worker state");
-    let Ok(submission) = lease.begin_submission() else {
-        mark_cancelled(report, batch.len());
-        return Some(BatchOutcome::Continue);
+    let submission = match lease.begin_submission() {
+        Ok(submission) => submission,
+        Err(reason) => return Some(mark_cancelled(report, batch.len(), reason)),
     };
     let result = submit_execution(rpc, skeleton, &mut worker.submit, &consumed);
     if let Some(submission) = submission.as_ref() {
@@ -413,14 +460,19 @@ fn submit_digest<R: Rpc>(
         }
         Err(RpcError::SubmitRejected(m)) => {
             worker.submit.rejected_combos.insert(fp);
+            report.rejected += 1;
             report.last_error = Some(format!("submit rejected: {m}"));
             None
         }
         Err(RpcError::PoolPolicyRejected(m)) => {
+            report.policy_rejected += 1;
             report.last_error = Some(format!("submit pool policy rejected: {m}"));
             None
         }
         Err(e) => {
+            if matches!(e, RpcError::Unavailable(_)) {
+                report.ambiguous += 1;
+            }
             report.last_error = Some(format!("submit failed: {e}"));
             report.skipped += batch.len();
             Some(BatchOutcome::RetryLater)

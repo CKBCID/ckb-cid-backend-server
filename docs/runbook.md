@@ -59,6 +59,7 @@ See `examples/cid.testnet.toml` / `examples/cid.network.toml.example`.
 | `[registry]` | `path` + `max_entries` for on-disk Process registry |
 | `[observe].api_bind` | HTTP Process registry API |
 | `[observe].health_bind` | `/healthz` `/readyz` `/stats` `/metrics` |
+| `[observe].tick_timeout_secs` | Tick time budget, default 60 seconds plus the normal poll interval between rounds |
 | `[loop]` | poll interval, confirmation depth, refund fee rate |
 
 Register existing Process state cells through the HTTP API. The former `process.example_policy_data_hashes` and `CID_EXAMPLE_POLICY_DATA_HASHES` settings are obsolete and can be removed.
@@ -134,17 +135,25 @@ script raw bytes then block/tx/output index (see contract
 
 Pinned `cid_process_example` pays the digest fee from Process state and rejects extra funding inputs with exit 38 (`UnsupportedFundingLock`).
 
-Assembly errors log `assemble.batch_failed` or `assemble.probe_failed`. Every tick starts a fresh scan of the current filter-accepted cells. Each Process can consider up to 64 subsets, including the first window. Large searches share that budget across legal batch sizes, give arrivals early probes, and vary the remaining order by tick. Some combinations may repeatedly fall outside the cap. This bounded-search starvation is accepted by design.
-
-Windows and probes use one input per full CID lock script. The worker reads candidate liveness on demand, with up to one window plus 64 reads per tick for isolation. It skips non-live Intentions and subsets with non-live guest-added funding inputs. Another Process state bound to this CID deployment cannot be used as funding. An unavailable lookup defers the search. Validation failures, dry-run or submit rejections, and conflicts advance to another subset when budget remains.
-
-Exit 37 pauses assembly for the audited v0.1.4 example ELF on a state with zero fee headroom. A state or Process code change re-enables assembly. Other guests continue through the capped scan. Exit 41 logs `process.unhealthy` and quarantines the state/code pair for the worker’s lifetime, blocking its assembly and filter refunds. Cells excluded during assembly stay live and are eligible for a fresh filter pass on later ticks.
+For the current worker, inspect `ssri.handle_skipped`, `assemble.batch_failed`
+and `assemble.invalid` together with the [Process snapshot](observability.md#json-snapshot).
+A failed handle chunk leaves its Intentions live. Other chunks can still run.
+An audited example with no fee headroom can pause on exit 37 until the state or
+code changes. Exit 41 logs `process.unhealthy` and quarantines the state and
+code pair for the worker's lifetime.
 
 ## Ops checklist
 
-1. For testnet v0.1.4 use `examples/cid.testnet.toml` and identify your live Process state cell.
+Use the [monitoring setup](monitoring.md) to configure Grafana and Prometheus.
+For a firing alert, follow the [alert runbook](monitoring.md#alert-runbook).
+
+1. Configure the [current testnet deployment](../README.md#orderbook-testnet-assets)
+   and enable `health_bind = "127.0.0.1:9100"` in the existing `[observe]` section.
 2. Start the daemon with `--config examples/cid.testnet.toml`.
-3. `POST /v1/processes` for each Process you operate.
-4. Watch the logs for `process.unregistered` and `submit.ok`. To check
-   `/readyz`, enable `observe.health_bind` on a loopback address.
-5. To disable a Process, call `DELETE /v1/processes/0x…`. The worker drains any pending transactions.
+3. Register each Process via `POST /v1/processes`. An empty daemon returns
+   503 on `/readyz`. Allow a full tick for registry changes to take effect.
+4. Check `cid sequencer status --json` or use the [HTTP probes](observability.md).
+   If `/healthz` fails, check the last completed tick and RPC latency.
+   If only `/readyz` fails, inspect `/stats` for `not_ready_reason` and each
+   unhealthy Process. Verify progress with `submit.ok` and `pending.settled`.
+5. To disable a Process, call `DELETE /v1/processes/0x…`. The worker drains pending transactions.

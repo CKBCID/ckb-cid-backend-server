@@ -37,5 +37,7 @@ confirmation_depth = 24
 
 [observe]
 # health_bind = "127.0.0.1:9100"
+# Maximum seconds per digest tick, excluding the poll interval (CID_TICK_TIMEOUT_SECS).
+# tick_timeout_secs = 60
 api_bind = "127.0.0.1:9101"
 log_format = "json"

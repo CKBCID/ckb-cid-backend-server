@@ -240,12 +240,25 @@ Registrations survive restarts. Scan cursors, pending transactions and
 rejection records live in memory. A restarted daemon scans from the
 beginning and can encounter a transaction that is still in the pool.
 
-For [monitoring](crates/cid-backend-daemon/src/observe.rs), uncomment
+For [monitoring](docs/observability.md), uncomment
 `health_bind = "127.0.0.1:9100"` under `[observe]` or set `CID_HEALTH_BIND`
-before startup.
-`/healthz` reports liveness, `/stats` returns JSON, and `/metrics` returns
-Prometheus text. `/readyz` reflects the last tick’s `scan_ok` flag. It can
-succeed with an empty registry, so check `GET /v1/processes` separately.
+before startup. `/healthz` detects a stalled digest loop. `/readyz` also
+requires a successful scan and at least one worker, with every worker
+healthy. Empty scans on healthy workers are fine. Use `/stats` for the
+readiness reason and per-Process state, and `/metrics` for Prometheus.
+Both expose RPC latency and errors, transaction outcomes and confirmation
+times, SSRI failure categories and the Intention backlog. Monitoring adds
+a periodic background Indexer scan for the backlog. A missing sample is
+reported as unavailable. See the [metric definitions and queries](docs/observability.md#rpc).
+
+The [Grafana dashboard](monitoring/grafana/cid-backend.json) and
+[Prometheus alerts](monitoring/prometheus/cid-backend.rules.yml) use the
+`cid-backend` scrape job. Follow the [setup and alert runbook](docs/monitoring.md)
+to connect a data source, test rules and configure notifications.
+
+Set `observe.tick_timeout_secs` or `CID_TICK_TIMEOUT_SECS` to allow enough
+time for one round (default 60 seconds). The daemon allows the normal
+poll interval in addition to this budget between completed ticks.
 
 ## Tests
 

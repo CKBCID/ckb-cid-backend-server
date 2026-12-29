@@ -1,0 +1,208 @@
+groups:
+  - name: cid-backend
+    interval: 15s
+    rules:
+      # One gate for dependent alarms. A stalled loop invalidates all worker
+      # health and backlog samples, even while the HTTP listener still replies.
+      - record: job_instance:cid_backend_loop_active
+        expr: |
+          (up{job="cid-backend"} == 1)
+          and on (job, instance) (cid_backend_tick_stale{job="cid-backend"} == 0)
+
+      - alert: CIDBackendScrapeDown
+        expr: up{job="cid-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cannot scrape CID Backend on {{ $labels.instance }}"
+          description: "Scrapes have failed for 1 minute. Check the daemon, health bind address and network path from Prometheus."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+
+      - alert: CIDBackendJobMissing
+        expr: absent(up{job="cid-backend"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No CID Backend targets discovered"
+          description: "Prometheus has seen no targets for the cid-backend job for 1 minute. Check the scrape configuration and service discovery."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+
+      - alert: CIDBackendMetricsMissing
+        expr: |
+          (up{job="cid-backend"} == 1)
+          unless on (job, instance) (
+            cid_backend_tick_stale{job="cid-backend"}
+            and on (job, instance) cid_backend_ready{job="cid-backend"}
+            and on (job, instance) cid_backend_backlog_available{job="cid-backend"}
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CID Backend metrics missing on {{ $labels.instance }}"
+          description: "Scrapes succeed but a required tick, readiness or backlog availability gauge has been missing for 2 minutes. Check the target port and daemon version."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#scrape-failures
+
+      - alert: CIDBackendLoopStalled
+        expr: |
+          (cid_backend_tick_stale{job="cid-backend"} == 1)
+          and on (job, instance) (up{job="cid-backend"} == 1)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "CID digest loop stalled on {{ $labels.instance }}"
+          description: "The loop has exceeded its configured timeout for 30 seconds. Inspect the last tick, RPC calls and outstanding worker batches."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+
+      # Keep the instance timer running even when different workers fail each tick.
+      - alert: CIDBackendNotReady
+        expr: |
+          (cid_backend_ready{job="cid-backend"} == 0)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CID Backend is not ready on {{ $labels.instance }}"
+          description: "Readiness has failed for 2 minutes with a responsive loop. Check not_ready_reason, scan_ok and the Process registry in /stats."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#loop-and-readiness
+
+      - alert: CIDBackendProcessUnhealthy
+        expr: |
+          (cid_backend_process_healthy{job="cid-backend"} == 0)
+          and on (job, instance, process_type_hash) (cid_backend_process_checked{job="cid-backend"} == 1)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Unhealthy CID Process on {{ $labels.instance }}"
+          description: "Process {{ $labels.process_type_hash }} has been unhealthy for 2 minutes. Check its status and last_error in /stats."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#process-health
+
+      # Group methods by node/indexer role and avoid noisy alerts on idle endpoints.
+      - record: job_instance_endpoint:cid_backend_rpc_requests:increase5m
+        expr: |
+          sum by (job, instance, endpoint) (increase(cid_backend_rpc_requests_total{job="cid-backend"}[5m]))
+
+      - alert: CIDBackendRPCHighErrorRate
+        expr: |
+          (
+            sum by (job, instance, endpoint) (increase(cid_backend_rpc_errors_total{job="cid-backend"}[5m]))
+            / (job_instance_endpoint:cid_backend_rpc_requests:increase5m{job="cid-backend"} >= 20)
+          ) > 0.10
+          and on (job, instance) (up{job="cid-backend"} == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High {{ $labels.endpoint }} RPC error rate on {{ $labels.instance }}"
+          description: "The 5-minute error ratio has exceeded 10% for 2 minutes with at least 20 requests. Break errors down by RPC method."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#rpc-quality
+
+      - alert: CIDBackendRPCSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, instance, endpoint, le) (rate(cid_backend_rpc_request_duration_seconds_bucket{job="cid-backend"}[5m]))
+          ) > 2.5
+          and on (job, instance, endpoint) (job_instance_endpoint:cid_backend_rpc_requests:increase5m{job="cid-backend"} >= 20)
+          and on (job, instance) (up{job="cid-backend"} == 1)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slow {{ $labels.endpoint }} RPC on {{ $labels.instance }}"
+          description: "The 5-minute p95 has exceeded 2.5 seconds for 3 minutes with at least 20 requests. Check latency by RPC method and provider."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#rpc-quality
+
+      - alert: CIDBackendPendingTooOld
+        expr: |
+          (cid_backend_process_oldest_pending_age_seconds{job="cid-backend"} > 600)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Old pending CID transaction on {{ $labels.instance }}"
+          description: "Process {{ $labels.process_type_hash }} has reported pending age above 10 minutes for 2 minutes. Check node admission and canonical confirmation depth."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-confirmation
+
+      - alert: CIDBackendConfirmationSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, instance, le) (rate(cid_backend_transaction_confirmation_duration_seconds_bucket{job="cid-backend"}[30m]))
+          ) > 600
+          and on (job, instance) (increase(cid_backend_transaction_confirmation_duration_seconds_count{job="cid-backend"}[30m]) >= 10)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slow CID settlement on {{ $labels.instance }}"
+          description: "The 30-minute p95 time to settlement has exceeded 10 minutes for 5 minutes with at least 10 settlements. Check block production and confirmation depth."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-confirmation
+
+      - alert: CIDBackendBacklogHigh
+        expr: |
+          (cid_backend_process_intentions_backlog{job="cid-backend"} > 100)
+          and on (job, instance) (cid_backend_backlog_available{job="cid-backend"} == 1)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CID Intention backlog on {{ $labels.instance }}"
+          description: "Process {{ $labels.process_type_hash }} has more than 100 waiting Intentions for 10 minutes. Compare incoming work with submissions and settlement."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#intention-backlog
+
+      - alert: CIDBackendBacklogUnavailable
+        expr: |
+          (cid_backend_backlog_available{job="cid-backend"} == 0)
+          and on (job, instance) (cid_backend_processes{job="cid-backend"} > 0)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CID backlog sample unavailable on {{ $labels.instance }}"
+          description: "Registered Processes have lacked a complete backlog sample for 5 minutes. Check backlog.unavailable logs and Indexer pagination."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#intention-backlog
+
+      - alert: CIDBackendSSRIErrorBurst
+        expr: |
+          (increase(cid_backend_process_ssri_failures_total{job="cid-backend"}[5m]) >= 5)
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Frequent CID SSRI failures on {{ $labels.instance }}"
+          description: "Process {{ $labels.process_type_hash }} has recorded at least 5 failures per 5-minute window for 2 minutes. Inspect SSRI stage and reason labels."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#ssri-failures
+
+      - alert: CIDBackendTransactionsDropped
+        expr: |
+          increase(cid_backend_transactions_dropped_total{job="cid-backend"}[10m]) >= 3
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated CID transaction drops on {{ $labels.instance }}"
+          description: "At least 3 tracked sends disappeared before inclusion in the last 10 minutes. Inspect pending.dropped events and node pool policy."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-loss
+
+      - alert: CIDBackendTransactionsReorged
+        expr: |
+          increase(cid_backend_transactions_reorged_total{job="cid-backend"}[10m]) > 0
+          and on (job, instance) job_instance:cid_backend_loop_active{job="cid-backend"}
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "CID transaction lost after inclusion on {{ $labels.instance }}"
+          description: "A previously included transaction disappeared in the last 10 minutes. Inspect pending.reorg and verify the canonical block."
+          runbook_url: https://github.com/CKBCID/ckb-cid-backend-server/blob/main/docs/monitoring.md#transaction-loss

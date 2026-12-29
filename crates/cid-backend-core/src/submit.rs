@@ -28,6 +28,8 @@ pub struct SubmitState {
 
 #[derive(Clone, Debug)]
 pub struct PendingTx {
+    /// Start of this send attempt, including one with a lost admission response.
+    pub(crate) submitted_at: Instant,
     pub consumed: Vec<Vec<u8>>,
     /// Outputs of this tx (e.g. Process recreate). Occupied until settlement
     /// so a confirming digest_ok cannot be spent again on the same fork.
@@ -82,6 +84,7 @@ pub fn submit_execution<R: Rpc>(
             return Err(RpcError::SubmitRejected(format!("fee_guard: {e}")));
         }
     }
+    let submitted_at = Instant::now();
     let result = rpc.submit_transaction(&skeleton.tx);
     let hash = match &result {
         Ok(hash) => hash.clone(),
@@ -118,6 +121,7 @@ pub fn submit_execution<R: Rpc>(
     state.pending.insert(
         hash.as_slice().to_vec(),
         PendingTx {
+            submitted_at,
             consumed: keys,
             created,
             seen_committed: false,

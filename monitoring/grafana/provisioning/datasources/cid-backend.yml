@@ -1,0 +1,10 @@
+# Optional. Omit this file if Grafana already has a Prometheus data source.
+apiVersion: 1
+datasources:
+  - name: CID Prometheus
+    uid: cid-backend-prometheus
+    type: prometheus
+    access: proxy
+    url: ${CID_PROMETHEUS_URL}
+    jsonData:
+      timeInterval: 15s

@@ -7,6 +7,7 @@
 //! exact TYPE_ID args for state cells.
 
 use crate::config::{ConfigError, DaemonConfig};
+use crate::rpc_metrics::{Endpoint, RpcMetrics};
 use cid_backend_core::host_query::{
     search_key_molecule_to_json, HostQueryRpc, IndexedLiveCell, DEFAULT_HOST_QUERY_PAGE_LIMIT,
     DEFAULT_HOST_QUERY_TIMEOUT_SECS,
@@ -16,7 +17,8 @@ use ckb_types::core::{DepType, ScriptHashType, TransactionView};
 use ckb_types::packed::{Byte32, CellInput, CellOutput, Header, OutPoint, RawHeader, Script};
 use ckb_types::prelude::*;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Indexer `limit` per `get_cells` call. Pagination continues until a short
 /// page (or empty objects). There is no page cap that drops the remainder.
@@ -34,6 +36,7 @@ pub struct CkbRpc {
     node_url: String,
     indexer_url: String,
     agent: ureq::Agent,
+    metrics: Arc<RpcMetrics>,
 }
 
 impl CkbRpc {
@@ -54,44 +57,28 @@ impl CkbRpc {
             node_url: node_url.into(),
             indexer_url: indexer_url.into(),
             agent,
+            metrics: Arc::default(),
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<RpcMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// All [`HostQueryRpc`] round-trips use a dedicated 10s bound (node or indexer).
     fn host_query_rpc_call(
         &self,
-        url: &str,
+        endpoint: Endpoint,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        let body = json!({
-            "id": 1,
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let resp = self
-            .agent
-            .post(url)
-            .set("Content-Type", "application/json")
-            .timeout(Duration::from_secs(DEFAULT_HOST_QUERY_TIMEOUT_SECS))
-            .send_json(body)
-            .map_err(|e| RpcError::Unavailable(format_rpc_transport_error(method, e)))?;
-        let v: Value = resp
-            .into_json()
-            .map_err(|_e| RpcError::Unavailable(format!("{method}: response decode failed")))?;
-        if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("rpc error");
-            let code = json_rpc_code(err);
-            return Err(map_rpc_error(method, code, msg));
-        }
-        match v.get("result") {
-            Some(r) => Ok(r.clone()),
-            None => Err(RpcError::Unavailable(format!("{method}: missing result"))),
-        }
+        self.query(
+            endpoint,
+            method,
+            params,
+            Some(Duration::from_secs(DEFAULT_HOST_QUERY_TIMEOUT_SECS)),
+        )
     }
 
     /// Kept for test fixtures; process code-hash prefixes are no longer used.
@@ -110,7 +97,7 @@ impl CkbRpc {
 
     /// Node JSON-RPC helper for local-chain bootstrap / confirmation polls.
     pub fn call_node(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.rpc_call(&self.node_url, method, params)
+        self.rpc_call(Endpoint::Node, method, params)
     }
 
     /// Fail-closed genesis identity: `get_block_hash("0x0")`.
@@ -139,35 +126,70 @@ impl CkbRpc {
         }
     }
 
-    fn rpc_call(&self, url: &str, method: &str, params: Value) -> Result<Value, RpcError> {
+    fn rpc_call(&self, endpoint: Endpoint, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.query(endpoint, method, params, None)
+    }
+
+    fn query(
+        &self,
+        endpoint: Endpoint,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RpcError> {
+        self.request(endpoint, method, params, timeout, |response| {
+            let v = response.map_err(RpcError::Unavailable)?;
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rpc error");
+                return Err(map_rpc_error(method, json_rpc_code(err), msg));
+            }
+            v.get("result")
+                .cloned()
+                .ok_or_else(|| RpcError::Unavailable(format!("{method}: missing result")))
+        })
+    }
+
+    /// Measure each physical request once, including the JSON-RPC envelope.
+    /// Dry-run needs the raw error code to choose its fallback. No metric lock
+    /// is held during network I/O, decoding or error classification.
+    fn request<T, E>(
+        &self,
+        endpoint: Endpoint,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        decode: impl FnOnce(Result<Value, String>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let url = match endpoint {
+            Endpoint::Node => &self.node_url,
+            Endpoint::Indexer => &self.indexer_url,
+        };
         let body = json!({
             "id": 1,
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        let resp = self
-            .agent
-            .post(url)
-            .set("Content-Type", "application/json")
+        let mut request = self.agent.post(url).set("Content-Type", "application/json");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let started = Instant::now();
+        let response = request
             .send_json(body)
-            .map_err(|e| RpcError::Unavailable(format_rpc_transport_error(method, e)))?;
-        let v: Value = resp.into_json().map_err(|_e| {
-            // Decode failures must not echo body/URL fragments via Display.
-            RpcError::Unavailable(format!("{method}: response decode failed"))
-        })?;
-        if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("rpc error");
-            let code = json_rpc_code(err);
-            return Err(map_rpc_error(method, code, msg));
-        }
-        match v.get("result") {
-            Some(r) => Ok(r.clone()),
-            None => Err(RpcError::Unavailable(format!("{method}: missing result"))),
-        }
+            .map_err(|e| format_rpc_transport_error(method, e))
+            .and_then(|resp| {
+                // Never include response bodies or URL fragments in errors.
+                resp.into_json()
+                    .map_err(|_| format!("{method}: response decode failed"))
+            });
+        let result = decode(response);
+        self.metrics
+            .observe(endpoint, method, started.elapsed(), result.is_err());
+        result
     }
 
     fn get_cells(&self, search_key: &Value) -> Result<Vec<LiveCell>, RpcError> {
@@ -175,7 +197,7 @@ impl CkbRpc {
         let mut out = Vec::new();
         loop {
             let result = self.rpc_call(
-                &self.indexer_url,
+                Endpoint::Indexer,
                 "get_cells",
                 json!([search_key, "asc", PAGE_LIMIT_HEX, after.clone()]),
             )?;
@@ -263,7 +285,7 @@ impl CkbRpc {
                 )));
             }
             let result = self.rpc_call(
-                &self.indexer_url,
+                Endpoint::Indexer,
                 "get_cells",
                 json!([&search_key, "asc", PAGE_LIMIT_HEX, after.clone()]),
             )?;
@@ -372,7 +394,7 @@ impl Rpc for CkbRpc {
 
     fn submit_transaction(&self, tx: &TransactionView) -> Result<Byte32, RpcError> {
         let result = self.rpc_call(
-            &self.node_url,
+            Endpoint::Node,
             "send_transaction",
             json!([tx_view_to_json(tx)?, "passthrough"]),
         )?;
@@ -393,7 +415,7 @@ impl Rpc for CkbRpc {
 
     fn get_transaction_status(&self, tx_hash: &Byte32) -> Result<TxStatus, RpcError> {
         let result = self.rpc_call(
-            &self.node_url,
+            Endpoint::Node,
             "get_transaction",
             json!([hex_bytes(tx_hash.as_slice())]),
         )?;
@@ -430,7 +452,7 @@ impl Rpc for CkbRpc {
     }
 
     fn tip_block_number(&self) -> Result<u64, RpcError> {
-        let result = self.rpc_call(&self.node_url, "get_tip_block_number", json!([]))?;
+        let result = self.rpc_call(Endpoint::Node, "get_tip_block_number", json!([]))?;
         parse_rpc_quantity(&result)
             .ok_or_else(|| RpcError::Unavailable("get_tip_block_number: invalid height".into()))
     }
@@ -439,7 +461,7 @@ impl Rpc for CkbRpc {
 impl HostQueryRpc for CkbRpc {
     fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
         let result = self.host_query_rpc_call(
-            &self.node_url,
+            Endpoint::Node,
             "get_live_cell",
             json!([out_point_json(out_point), true]),
         )?;
@@ -473,7 +495,7 @@ impl HostQueryRpc for CkbRpc {
 
     fn get_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, RpcError> {
         let result =
-            self.host_query_rpc_call(&self.node_url, "get_block_hash", json!([hex_u64(number)]))?;
+            self.host_query_rpc_call(Endpoint::Node, "get_block_hash", json!([hex_u64(number)]))?;
         if result.is_null() {
             return Ok(None);
         }
@@ -488,7 +510,7 @@ impl HostQueryRpc for CkbRpc {
 
     fn get_header_by_number(&self, number: u64) -> Result<Option<Vec<u8>>, RpcError> {
         let result = self.host_query_rpc_call(
-            &self.node_url,
+            Endpoint::Node,
             "get_header_by_number",
             json!([hex_u64(number)]),
         )?;
@@ -500,7 +522,7 @@ impl HostQueryRpc for CkbRpc {
 
     fn get_header(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
         let result =
-            self.host_query_rpc_call(&self.node_url, "get_header", json!([hex_bytes(hash)]))?;
+            self.host_query_rpc_call(Endpoint::Node, "get_header", json!([hex_bytes(hash)]))?;
         if result.is_null() {
             return Ok(None);
         }
@@ -509,7 +531,7 @@ impl HostQueryRpc for CkbRpc {
 
     fn get_transaction(&self, tx_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
         let result = self.host_query_rpc_call(
-            &self.node_url,
+            Endpoint::Node,
             "get_transaction",
             json!([hex_bytes(tx_hash)]),
         )?;
@@ -577,7 +599,7 @@ impl HostQueryRpc for CkbRpc {
         let order_str = if order == 0 { "asc" } else { "desc" };
         // 10s host-query timeout; honor asc/desc; opaque indexer cursor (P2).
         let result = self.host_query_rpc_call(
-            &self.indexer_url,
+            Endpoint::Indexer,
             "get_cells",
             json!([search_key, order_str, hex_u64(page_limit), after_val]),
         )?;
@@ -807,7 +829,7 @@ fn committed_block_number(
     {
         return Ok(number);
     }
-    let header = rpc.rpc_call(&rpc.node_url, "get_header", json!([hex_bytes(block_hash)]))?;
+    let header = rpc.rpc_call(Endpoint::Node, "get_header", json!([hex_bytes(block_hash)]))?;
     if header.is_null() {
         return Err(RpcError::Unavailable(
             "get_header returned null (non-canonical or reorg)".into(),
@@ -893,37 +915,23 @@ fn map_rpc_error(method: &str, code: Option<i64>, msg: &str) -> RpcError {
 
 impl CkbRpc {
     fn dry_run_rpc_call(&self, method: &str, params: Value) -> Result<(), (Option<i64>, String)> {
-        let body = json!({
-            "id": 1,
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let resp = self
-            .agent
-            .post(&self.node_url)
-            .set("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(|e| (None, format_rpc_transport_error(method, e)))?;
-        let v: Value = resp
-            .into_json()
-            .map_err(|_| (None, format!("{method}: response decode failed")))?;
-        if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("rpc error")
-                .to_string();
-            let code = json_rpc_code(err);
-            return Err((code, msg));
-        }
-        let result = &v["result"];
-        let has_uint = |key: &str| result.get(key).and_then(parse_rpc_quantity).is_some();
-        if has_uint("cycles") && (method != "test_tx_pool_accept" || has_uint("fee")) {
-            Ok(())
-        } else {
-            Err((None, format!("{method}: missing or invalid result")))
-        }
+        self.request(Endpoint::Node, method, params, None, |response| {
+            let v = response.map_err(|message| (None, message))?;
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rpc error");
+                return Err((json_rpc_code(err), msg.to_string()));
+            }
+            let result = &v["result"];
+            let has_uint = |key: &str| result.get(key).and_then(parse_rpc_quantity).is_some();
+            if has_uint("cycles") && (method != "test_tx_pool_accept" || has_uint("fee")) {
+                Ok(())
+            } else {
+                Err((None, format!("{method}: missing or invalid result")))
+            }
+        })
     }
 }
 
@@ -1724,6 +1732,9 @@ mod tests {
         assert_eq!(all.len(), 101);
         assert_eq!(all[100].capacity(), 42);
         assert_eq!(&all[100].data, &[0x7f, b'E', b'L', b'F']);
+        let snapshot = rpc2.metrics.snapshot();
+        assert_eq!(snapshot.requests, 2, "one RPC per page");
+        assert_eq!(snapshot.series[0].endpoint, Endpoint::Indexer);
     }
 
     #[test]
@@ -1780,6 +1791,7 @@ mod tests {
                 Err(RpcError::SubmitRejected(_))
             ));
         }
+        assert_eq!(rpc.metrics.snapshot().requests, 0);
     }
 
     #[test]
@@ -1803,6 +1815,13 @@ mod tests {
         let rpc = CkbRpc::new(&url, &url);
         let tx = ckb_types::core::TransactionBuilder::default().build();
         rpc.dry_run_transaction(&tx).expect("estimate ok");
+        let snapshot = rpc.metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (2, 1));
+        assert_eq!(snapshot.error_ratio, 0.5);
+        assert_eq!(snapshot.series[0].method, "estimate_cycles");
+        assert_eq!(snapshot.series[0].errors, 0);
+        assert_eq!(snapshot.series[1].method, "test_tx_pool_accept");
+        assert_eq!(snapshot.series[1].errors, 1);
     }
 
     #[test]
@@ -1829,6 +1848,8 @@ mod tests {
         let rpc = CkbRpc::new(&url, &url);
         let tx = ckb_types::core::TransactionBuilder::default().build();
         rpc.dry_run_transaction(&tx).expect("already admitted");
+        // The higher-level idempotency decision does not erase the RPC error.
+        assert_eq!(rpc.metrics.snapshot().errors, 1);
     }
 
     #[test]
@@ -1852,6 +1873,8 @@ mod tests {
                 rpc.dry_run_transaction(&tx),
                 Err(RpcError::Unavailable(_))
             ));
+            let snapshot = rpc.metrics.snapshot();
+            assert_eq!(snapshot.errors, if pool_missing { 2 } else { 1 });
         }
     }
 
@@ -1978,6 +2001,72 @@ mod tests {
             }
         );
         assert_eq!(rpc.tip_block_number().unwrap(), 32);
+        let snapshot = rpc.metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (4, 0));
+        assert!(snapshot
+            .series
+            .iter()
+            .any(|s| s.method == "get_header" && s.requests == 1));
+    }
+
+    #[test]
+    fn rpc_metrics_track_routes_even_when_node_and_indexer_share_a_url() {
+        let url = spawn_mock(Arc::new(|method, _| match method {
+            "get_cells" => Ok(cells_result(vec![])),
+            "get_block_hash" => Err((-1, "SECRET_MARKER".into())),
+            _ => Ok(Value::Null),
+        }));
+        let metrics = Arc::new(RpcMetrics::default());
+        let rpc = CkbRpc::new(&url, &url).with_metrics(metrics.clone());
+        rpc.call_node("get_cells", json!([])).unwrap();
+        rpc.list_live_intentions(&CID_CODE, ScriptHashType::Type)
+            .unwrap();
+        assert!(HostQueryRpc::get_block_hash(&rpc, 1).is_err());
+        rpc.call_node("SECRET_METHOD", json!(["SECRET_PARAMS"]))
+            .unwrap();
+
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (4, 1));
+        assert_eq!(snapshot.series.len(), 4);
+        for (endpoint, method, errors) in [
+            (Endpoint::Node, "get_cells", 0),
+            (Endpoint::Indexer, "get_cells", 0),
+            (Endpoint::Node, "get_block_hash", 1),
+            (Endpoint::Node, "other", 0),
+        ] {
+            let series = snapshot
+                .series
+                .iter()
+                .find(|s| s.endpoint == endpoint && s.method == method)
+                .expect("route");
+            assert_eq!((series.requests, series.errors), (1, errors));
+            assert_eq!(series.request_duration_seconds.count(), 1);
+        }
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("SECRET"));
+        assert!(!json.contains(&url));
+    }
+
+    #[test]
+    fn rpc_metrics_count_json_decode_and_missing_result_failures_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for body in ["invalid json", r#"{"id":1,"jsonrpc":"2.0"}"#] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_http_json(&mut stream).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let rpc = CkbRpc::new(&url, &url);
+        for reason in ["response decode failed", "missing result"] {
+            let error = rpc.tip_block_number().unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        server.join().unwrap();
+        let snapshot = rpc.metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (2, 2));
+        assert_eq!(snapshot.series[0].request_duration_seconds.count(), 2);
     }
 
     fn free_localhost_port() -> u16 {
@@ -1994,6 +2083,9 @@ mod tests {
             format!("http://user:SECRET_MARKER@127.0.0.1:{port}/v1?api_key=prefix@TOKEN_MARKER");
         let rpc = CkbRpc::new(&secret_url, &secret_url);
         let err = rpc.tip_block_number().unwrap_err();
+        let snapshot = rpc.metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (1, 1));
+        let json = serde_json::to_string(&snapshot).unwrap();
         let msg = err.to_string();
         assert!(
             msg.contains("get_tip_block_number"),
@@ -2011,6 +2103,7 @@ mod tests {
             "prefix@",
             &format!("127.0.0.1:{port}"),
         ] {
+            assert!(!json.contains(leak));
             assert!(
                 !msg.contains(leak),
                 "RpcError must not embed {leak:?}: {msg}"
@@ -2040,6 +2133,7 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let rpc = CkbRpc::new(&secret_url, &secret_url);
         let err = rpc.tip_block_number().unwrap_err();
+        assert_eq!(rpc.metrics.snapshot().errors, 1);
         let msg = err.to_string();
         assert!(
             msg.contains("HTTP 500") || msg.contains("transport"),
@@ -3105,6 +3199,12 @@ mod tests {
             cursor.is_empty(),
             "indexer end-of-scan cursor 0x normalizes to empty, got {cursor:?}"
         );
+        let snapshot = rpc.metrics.snapshot();
+        assert_eq!((snapshot.requests, snapshot.errors), (3, 0));
+        assert!(snapshot
+            .series
+            .iter()
+            .any(|s| s.endpoint == Endpoint::Indexer && s.method == "get_cells"));
     }
 
     #[test]

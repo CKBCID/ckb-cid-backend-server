@@ -187,5 +187,6 @@ Intentions again.
 | `pending.reorg` | A previously committed/confirming tx is now Dropped |
 | `reorg.tip_rewind` | Tip height moved backwards |
 | `pending.tip_rewind` | Committed status observed a tip rewind; occupancy kept this tick |
-| `submit.rejected_combo` | Cached combo skipped without a new submit (`debug`) |
-| `dry_run.rejected` / `submit.rejected` | Permanent transaction validation rejection. The combination is cached and other eligible combinations can still run. |
+
+Check the [per-Process snapshot](observability.md#json-snapshot) for
+dry-run and submission rejections, including cached combinations.
