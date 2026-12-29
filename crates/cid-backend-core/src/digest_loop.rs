@@ -6,7 +6,7 @@ use crate::process_batch::{BatchOutcome, BatchReportDelta};
 use crate::process_busy::ProcessBusyMap;
 use crate::rpc::{out_point_key, Rpc, RpcError, TxStatus};
 use crate::scan::{scan_intentions_for_process, ScannedIntention};
-use crate::ssri::{validate_batch_plan, SsriHost};
+use crate::ssri::{validate_batch_plan, SsriFailures, SsriHost, SsriStage};
 use crate::submit::{execution_code_key, SubmitState};
 use crate::type_id::TypeIdCodeDep;
 pub use crate::worker_commands::{WorkerCommand, WorkerCommands};
@@ -102,8 +102,25 @@ pub enum ProcessStatus {
     WorkerUnavailable,
 }
 
+/// Events from this tick only. Latencies follow one send attempt through
+/// repeated polls, with a separate sample for the first inclusion and settlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransactionReport {
+    pub commit_times: Vec<Duration>,
+    pub confirmation_times: Vec<Duration>,
+    pub dropped: usize,
+    pub reorged: usize,
+    pub rejected: usize,
+    pub policy_rejected: usize,
+    pub ambiguous: usize,
+    pub confirming: usize,
+    pub oldest_pending: Option<Instant>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessReport {
+    pub transactions: TransactionReport,
+    pub ssri_failures: SsriFailures,
     pub status: ProcessStatus,
     pub scanned: usize,
     pub skipped: usize,
@@ -123,6 +140,10 @@ impl ProcessReport {
         self.submitted += delta.submitted;
         self.skipped += delta.skipped;
         self.conflicts += delta.conflicts;
+        self.transactions.rejected += delta.rejected;
+        self.transactions.policy_rejected += delta.policy_rejected;
+        self.transactions.ambiguous += delta.ambiguous;
+        self.ssri_failures.merge(&delta.ssri_failures);
         if let Some(error) = delta.last_error {
             // A conflict or an isolated skipped chunk can coexist with a working Process.
             if delta.conflicts > 0 || delta.submitted > 0 || outcome == BatchOutcome::SkippedNone {
@@ -467,7 +488,14 @@ where
         // Publish one complete snapshot, including occupancy on early RPC failure.
         for (hash, process) in &mut report.processes {
             if let Some(worker) = self.workers.get(hash) {
-                process.pending_in_flight = worker.with_state(|s| s.submit.pending.len());
+                worker.with_state(|state| {
+                    let pending = &state.submit.pending;
+                    process.pending_in_flight = pending.len();
+                    process.transactions.oldest_pending =
+                        pending.values().map(|tx| tx.submitted_at).min();
+                    process.transactions.confirming =
+                        pending.values().filter(|tx| tx.currently_committed).count();
+                });
                 if !worker.is_running() {
                     process.fail(ProcessStatus::WorkerUnavailable, "worker thread exited");
                 }
@@ -609,6 +637,7 @@ where
             let context = match self.ssri.new_context(&process.binary) {
                 Ok(ctx) => ctx,
                 Err(error) => {
+                    current.ssri_failures.record(SsriStage::NewContext, &error);
                     tracing::warn!(target: LOG_TARGET, event = "ssri.new_context_failed",
                         process_type_hash = %hex_pref(&hash), %error);
                     current.fail(
@@ -621,6 +650,7 @@ where
             let plan = match self.ssri.get_batch_plan(&process.binary) {
                 Ok(plan) => plan,
                 Err(error) => {
+                    current.ssri_failures.record(SsriStage::Batch, &error);
                     tracing::warn!(target: LOG_TARGET, event = "ssri.batch_failed",
                         process_type_hash = %hex_pref(&hash), %error);
                     current.fail(ProcessStatus::SsriFailed, format!("Process.batch: {error}"));
@@ -628,6 +658,7 @@ where
                 }
             };
             if let Err(error) = validate_batch_plan(&plan) {
+                current.ssri_failures.record_invalid_plan();
                 tracing::warn!(target: LOG_TARGET, event = "ssri.batch_invalid",
                     process_type_hash = %hex_pref(&hash), %error);
                 current.fail(
@@ -834,6 +865,10 @@ where
                             if let Ok(TxStatus::Committed { block_number, .. }) = status {
                                 if !pending.seen_committed {
                                     pending.seen_committed = true;
+                                    current
+                                        .transactions
+                                        .commit_times
+                                        .push(pending.submitted_at.elapsed());
                                     tracing::info!(
                                         target: LOG_TARGET,
                                         event = "pending.committed",
@@ -874,12 +909,14 @@ where
                                 .unwrap_or(false)
                         });
                         if seen_committed {
+                            current.transactions.reorged += 1;
                             tracing::info!(
                                 target: LOG_TARGET,
                                 event = "pending.reorg",
                                 tx_hash = %tx_hex,
                             );
                         } else {
+                            current.transactions.dropped += 1;
                             tracing::info!(
                                 target: LOG_TARGET,
                                 event = "pending.dropped",
@@ -959,7 +996,12 @@ where
                                 // cells in the same or later ticks. Drop/reorg paths
                                 // (pending still present) clear in_flight; a deep reorg
                                 // after settle is an open choice (see PR).
-                                state.submit.pending.remove(&hash_bytes);
+                                if let Some(pending) = state.submit.pending.remove(&hash_bytes) {
+                                    current
+                                        .transactions
+                                        .confirmation_times
+                                        .push(pending.submitted_at.elapsed());
+                                }
                             } else if let Some(pending) = state.submit.pending.get_mut(&hash_bytes)
                             {
                                 pending.currently_committed = true;
@@ -1299,6 +1341,7 @@ mod worker_cmd_tests {
             w.submit.pending.insert(
                 vec![0x01],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,

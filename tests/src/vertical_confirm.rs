@@ -52,8 +52,18 @@ mod tests {
             }
         ));
 
+        let sent = first.processes[&hash].transactions.oldest_pending.unwrap();
+        let mut commit_time = None;
         for i in 0..2 {
             let report = loop_.tick();
+            let tx = &report.processes[&hash].transactions;
+            assert_eq!(tx.confirming, 1);
+            assert_eq!(tx.oldest_pending, Some(sent));
+            assert_eq!(tx.commit_times.len(), usize::from(i == 0));
+            if i == 0 {
+                commit_time = Some(tx.commit_times[0]);
+            }
+            assert!(tx.confirmation_times.is_empty());
             assert_eq!(report.submitted, 0, "tick {i}: depth 3 not met");
             assert_eq!(loop_.rpc().submitted().len(), 1);
             assert!(
@@ -76,6 +86,11 @@ mod tests {
         }
 
         let settled = loop_.tick();
+        let tx = &settled.processes[&hash].transactions;
+        assert_eq!(tx.confirming, 0);
+        assert!(tx.commit_times.is_empty());
+        assert_eq!(tx.confirmation_times.len(), 1);
+        assert!(tx.confirmation_times[0] >= commit_time.unwrap());
         assert_eq!(
             settled.submitted, 1,
             "depth met: next digest_ok may proceed"
@@ -97,6 +112,44 @@ mod tests {
             tx2_process.tx_hash(),
             tx_hash,
             "after settlement, next digest_ok spends Process recreate"
+        );
+    }
+
+    #[test]
+    fn noncanonical_inclusion_and_rpc_failure_cannot_settle_or_duplicate_samples() {
+        let rpc = FakeRpc::new();
+        let hash = script_hash32(&process_type_script(21));
+        rpc.insert_block_hash(0, [1; 32]);
+        rpc.insert_cell(process_cell(21, 400_0000_0000, vec![]));
+        rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
+        let mut digest = loop_with_resolver(rpc, ScriptedSsri::mimic((1, 2)), cfg(1), 21);
+        assert_eq!(digest.tick().submitted, 1);
+
+        digest.rpc().insert_block_hash(0, [2; 32]);
+        let fork = digest.tick();
+        let tx = &fork.processes[&hash].transactions;
+        assert_eq!(tx.commit_times.len(), 1);
+        assert_eq!(tx.confirming, 0);
+        assert!(tx.confirmation_times.is_empty());
+        assert!(tx.oldest_pending.is_some());
+
+        digest.rpc().fail_status_queries();
+        let unavailable = digest.tick();
+        let pending = &unavailable.processes[&hash].transactions;
+        assert!(pending.commit_times.is_empty() && pending.confirmation_times.is_empty());
+        assert_eq!(pending.oldest_pending, tx.oldest_pending);
+        assert_eq!((pending.dropped, pending.reorged), (0, 0));
+
+        digest.rpc().restore_status_queries();
+        digest.rpc().insert_block_hash(0, [1; 32]);
+        let recovered = digest.tick();
+        let settled = &recovered.processes[&hash].transactions;
+        assert!(settled.commit_times.is_empty());
+        assert_eq!(settled.confirmation_times.len(), 1);
+        assert!(settled.oldest_pending.is_none());
+        assert_eq!(
+            digest.tick().processes[&hash].transactions,
+            Default::default()
         );
     }
 
@@ -131,6 +184,10 @@ mod tests {
         let attempts_before = loop_.rpc().submit_attempts();
         let orig_key = tx_hash.as_slice().to_vec();
         let rewind_tick = loop_.tick();
+        assert!(rewind_tick.processes[&hash]
+            .transactions
+            .confirmation_times
+            .is_empty());
         assert_eq!(
             rewind_tick.submitted, 0,
             "stale tip 100 vs rewind-to-90 must not release occupancy for another digest"

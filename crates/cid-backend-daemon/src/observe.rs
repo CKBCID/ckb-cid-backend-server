@@ -3,7 +3,10 @@
 //! Bind with `CID_HEALTH_BIND` (unset/empty = disabled). The digest loop is
 //! not blocked: the listener runs on a background thread. State is memory-only.
 
+use crate::activity::{write_activity, Activity};
+use crate::backlog::BacklogSample;
 use crate::config::DEFAULT_TICK_TIMEOUT;
+use crate::rpc_metrics::{RpcMetrics, RpcSnapshot};
 use cid_backend_core::{ProcessStatus, TickReport};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -24,18 +27,23 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Opt-in liveness port: a few dozen workers is enough for probes + scrape.
 const MAX_HEALTH_WORKERS: usize = 32;
 
-/// The HTTP thread never locks a worker or performs RPC. Only a completed tick
-/// replaces the published state. Probe deadlines use monotonic time.
+const BACKLOG_MIN_TTL: Duration = Duration::from_secs(120);
+
+/// The HTTP thread never locks a worker or performs RPC. Completed ticks publish
+/// worker state. RPC counters advance after each request. Probe deadlines use monotonic time.
 #[derive(Debug)]
 pub struct DaemonStats {
     poll_interval: Duration,
     tick_timeout: Duration,
+    rpc: Arc<RpcMetrics>,
     state: Mutex<Published>,
 }
 
 #[derive(Debug)]
 struct Published {
     updated_at: Instant,
+    backlog_sample: Option<(Instant, u64)>,
+    activity: Activity,
     ticks: u64,
     scanned: u64,
     skipped: u64,
@@ -57,6 +65,13 @@ pub struct ProcessSnapshot {
     pub submitted: u64,
     pub conflicts: u64,
     pub pending_in_flight: u64,
+    pub confirming: u64,
+    pub oldest_pending_age_seconds: f64,
+    pub intentions_backlog: Option<u64>,
+    #[serde(flatten)]
+    pub activity: Activity,
+    #[serde(skip)]
+    oldest_pending: Option<Instant>,
     pub last_success_at: Option<u64>,
     pub last_submit_at: Option<u64>,
     pub last_error: Option<String>,
@@ -70,6 +85,13 @@ pub struct StatsSnapshot {
     pub submitted: u64,
     pub conflicts: u64,
     pub pending_in_flight: u64,
+    pub confirming: u64,
+    pub oldest_pending_age_seconds: f64,
+    pub intentions_backlog: Option<u64>,
+    #[serde(flatten)]
+    pub activity: Activity,
+    pub backlog_sampled_at: Option<u64>,
+    pub rpc: RpcSnapshot,
     pub last_tick_at: u64,
     pub last_error: Option<String>,
     pub scan_ok: bool,
@@ -88,7 +110,10 @@ impl DaemonStats {
         Self {
             poll_interval,
             tick_timeout,
+            rpc: Arc::default(),
             state: Mutex::new(Published {
+                activity: Activity::default(),
+                backlog_sample: None,
                 updated_at: Instant::now(),
                 ticks: 0,
                 scanned: 0,
@@ -103,7 +128,18 @@ impl DaemonStats {
         }
     }
 
+    pub fn rpc_metrics(&self) -> Arc<RpcMetrics> {
+        Arc::clone(&self.rpc)
+    }
+
     pub fn observe(&self, report: &TickReport) {
+        self.observe_with_backlog(report, None);
+    }
+
+    pub fn observe_with_backlog(&self, report: &TickReport, backlog: Option<&BacklogSample>) {
+        let backlog = backlog.filter(|sample| {
+            !report.processes.is_empty() && sample.counts.keys().eq(report.processes.keys())
+        });
         let mut state = self.state.lock().expect("daemon stats");
         state.updated_at = Instant::now();
         let now = now_ms();
@@ -113,12 +149,14 @@ impl DaemonStats {
         state.submitted += report.submitted as u64;
         state.conflicts += report.conflicts as u64;
         state.last_tick_at = now;
+        state.backlog_sample = backlog.map(|s| (s.completed_at, s.sampled_at_ms));
         state.scan_ok = report.scan_ok;
         state.last_error.clone_from(&report.last_error);
         state
             .processes
             .retain(|hash, _| report.processes.contains_key(hash));
         for (hash, tick) in &report.processes {
+            state.activity.record(tick);
             let process = state
                 .processes
                 .entry(*hash)
@@ -126,6 +164,10 @@ impl DaemonStats {
                     process_type_hash: format!("0x{}", hex::encode(hash)),
                     ..Default::default()
                 });
+            process.activity.record(tick);
+            process.confirming = tick.transactions.confirming as u64;
+            process.oldest_pending = tick.transactions.oldest_pending;
+            process.intentions_backlog = backlog.map(|sample| sample.counts[hash]);
             process.status = tick.status;
             process.healthy = tick.status == ProcessStatus::Healthy;
             process.scanned += tick.scanned as u64;
@@ -180,17 +222,42 @@ impl DaemonStats {
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
+        let rpc = self.rpc.snapshot();
         let state = self.state.lock().expect("daemon stats");
-        let stale = self.stale(&state, Instant::now());
+        let now = Instant::now();
+        let stale = self.stale(&state, now);
         let not_ready_reason = Self::not_ready_reason(&state, stale);
+        // Polling publishes an asynchronous result on the following tick.
+        // A long configured sleep must not expire every sample before publication.
+        let max_age = BACKLOG_MIN_TTL.max(self.poll_interval.saturating_mul(2));
+        let backlog_sampled_at = state
+            .backlog_sample
+            .filter(|(completed, _)| !stale && now.saturating_duration_since(*completed) < max_age)
+            .map(|(_, ms)| ms);
         let mut processes: Vec<_> = state.processes.values().cloned().collect();
-        if stale {
-            for process in processes.iter_mut().filter(|p| p.healthy) {
+        for process in &mut processes {
+            if stale && process.healthy {
                 process.status = ProcessStatus::Stale;
                 process.healthy = false;
             }
+            process.oldest_pending_age_seconds = process
+                .oldest_pending
+                .map_or(0., |t| now.saturating_duration_since(t).as_secs_f64());
+            if backlog_sampled_at.is_none() {
+                process.intentions_backlog = None;
+            }
         }
         StatsSnapshot {
+            rpc,
+            activity: state.activity.clone(),
+            confirming: processes.iter().map(|p| p.confirming).sum(),
+            oldest_pending_age_seconds: processes
+                .iter()
+                .map(|p| p.oldest_pending_age_seconds)
+                .fold(0., f64::max),
+            backlog_sampled_at,
+            intentions_backlog: backlog_sampled_at
+                .map(|_| processes.iter().filter_map(|p| p.intentions_backlog).sum()),
             ticks: state.ticks,
             scanned: state.scanned,
             skipped: state.skipped,
@@ -217,6 +284,12 @@ impl DaemonStats {
             ("submitted_total", "counter", s.submitted),
             ("conflicts_total", "counter", s.conflicts),
             ("pending_in_flight", "gauge", s.pending_in_flight),
+            ("confirming", "gauge", s.confirming),
+            (
+                "backlog_available",
+                "gauge",
+                u64::from(s.intentions_backlog.is_some()),
+            ),
             ("last_tick_at_ms", "gauge", s.last_tick_at),
             ("ready", "gauge", u64::from(s.ready)),
             ("tick_stale", "gauge", u64::from(s.stale)),
@@ -244,6 +317,7 @@ impl DaemonStats {
             ("submitted_total", "counter", |p| p.submitted),
             ("conflicts_total", "counter", |p| p.conflicts),
             ("pending_in_flight", "gauge", |p| p.pending_in_flight),
+            ("confirming", "gauge", |p| p.confirming),
             ("last_success_at_ms", "gauge", |p| {
                 p.last_success_at.unwrap_or(0)
             }),
@@ -263,6 +337,36 @@ impl DaemonStats {
                 .unwrap();
             }
         }
+        writeln!(text, "# TYPE cid_backend_oldest_pending_age_seconds gauge\ncid_backend_oldest_pending_age_seconds {}", s.oldest_pending_age_seconds).unwrap();
+        writeln!(
+            text,
+            "# TYPE cid_backend_process_oldest_pending_age_seconds gauge"
+        )
+        .unwrap();
+        let mut activity = Vec::with_capacity(s.processes.len());
+        for process in &s.processes {
+            let label = format!("process_type_hash=\"{}\"", process.process_type_hash);
+            writeln!(
+                text,
+                "cid_backend_process_oldest_pending_age_seconds{{{label}}} {}",
+                process.oldest_pending_age_seconds
+            )
+            .unwrap();
+            activity.push((label, &process.activity));
+        }
+        if let (Some(count), Some(ms)) = (s.intentions_backlog, s.backlog_sampled_at) {
+            writeln!(text, "# TYPE cid_backend_backlog_sampled_at_ms gauge\ncid_backend_backlog_sampled_at_ms {ms}").unwrap();
+            writeln!(text, "# TYPE cid_backend_intentions_backlog gauge\ncid_backend_intentions_backlog {count}").unwrap();
+            writeln!(text, "# TYPE cid_backend_process_intentions_backlog gauge").unwrap();
+            for process in &s.processes {
+                if let Some(value) = process.intentions_backlog {
+                    writeln!(text, "cid_backend_process_intentions_backlog{{process_type_hash=\"{}\"}} {value}", process.process_type_hash).unwrap();
+                }
+            }
+        }
+        write_activity(&mut text, "cid_backend_", &[(String::new(), &s.activity)]);
+        write_activity(&mut text, "cid_backend_process_", &activity);
+        s.rpc.write_prometheus(&mut text);
         text
     }
 }
@@ -273,7 +377,7 @@ impl Default for DaemonStats {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -577,6 +681,182 @@ mod tests {
             processes: BTreeMap::from([([1; 32], worker)]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn activity_is_cumulative_but_pending_and_process_membership_are_current() {
+        use cid_backend_core::ssri::SsriStage;
+        use cid_backend_core::{ProcessReport, TransactionReport};
+
+        let stats = DaemonStats::new();
+        let mut tick = healthy_tick();
+        let first = tick.processes.get_mut(&[1; 32]).unwrap();
+        first.transactions = TransactionReport {
+            oldest_pending: Some(Instant::now() - Duration::from_secs(8)),
+            confirming: 1,
+            commit_times: vec![Duration::from_millis(1500), Duration::from_secs(5)],
+            confirmation_times: vec![Duration::from_secs(6)],
+            rejected: 1,
+            policy_rejected: 3,
+            ambiguous: 2,
+            dropped: 1,
+            reorged: 1,
+        };
+        first
+            .ssri_failures
+            .record(SsriStage::Handle, &SsriError::Unusable("guest text".into()));
+        let mut second = ProcessReport {
+            status: ProcessStatus::Healthy,
+            ..Default::default()
+        };
+        second
+            .ssri_failures
+            .record(SsriStage::Handle, &SsriError::Unusable("other".into()));
+        second
+            .transactions
+            .commit_times
+            .push(Duration::from_secs(2));
+        tick.processes.insert([2; 32], second);
+        stats.observe(&tick);
+        let json = serde_json::to_value(stats.snapshot()).unwrap();
+        assert_eq!(json["transactions"]["committed"], 3);
+        assert_eq!(json["transactions"]["settled"], 1);
+        assert_eq!(json["transactions"]["rejected"], 1);
+        assert_eq!(json["transactions"]["policy_rejected"], 3);
+        assert_eq!(json["transactions"]["ambiguous"], 2);
+        assert_eq!(json["transactions"]["commit_duration_seconds"]["sum"], 8.5);
+        assert_eq!(
+            json["transactions"]["confirmation_duration_seconds"]["sum"],
+            6.
+        );
+        assert_eq!(json["processes"][0]["transactions"]["committed"], 2);
+        assert_eq!(
+            json["processes"][0]["ssri_failures"]["handle"]["unusable"],
+            1
+        );
+        assert_eq!(json["ssri_failures"]["handle"]["unusable"], 2);
+        assert_eq!(json["confirming"], 1);
+        assert!(json["oldest_pending_age_seconds"].as_f64().unwrap() >= 8.);
+        assert_eq!(
+            json["oldest_pending_age_seconds"],
+            json["processes"][0]["oldest_pending_age_seconds"]
+        );
+        assert!(json["processes"][0].get("oldest_pending").is_none());
+
+        let metrics = stats.prometheus();
+        let label = format!("process_type_hash=\"0x{}\"", "01".repeat(32));
+        assert!(metrics.contains("cid_backend_transactions_dropped_total 1\n"));
+        assert!(metrics.contains("cid_backend_transactions_reorged_total 1\n"));
+        assert!(metrics
+            .contains("cid_backend_transaction_commit_duration_seconds_bucket{le=\"2\"} 2\n"));
+        assert!(metrics.contains(&format!(
+            "cid_backend_process_transaction_confirmation_duration_seconds_count{{{label}}} 1\n"
+        )));
+        assert!(metrics
+            .contains("cid_backend_ssri_errors_total{stage=\"handle\",reason=\"unusable\"} 2\n"));
+        assert!(metrics.contains(&format!("cid_backend_process_ssri_errors_total{{{label},stage=\"handle\",reason=\"unusable\"}} 1\n")));
+        assert!(!metrics.contains("guest text"));
+        let mut families = std::collections::HashSet::new();
+        for line in metrics.lines().filter(|l| l.starts_with("# TYPE ")) {
+            assert!(
+                families.insert(line.split_whitespace().nth(2).unwrap()),
+                "{line}"
+            );
+        }
+
+        stats.observe(&healthy_tick());
+        let current = stats.snapshot();
+        assert_eq!(current.processes.len(), 1);
+        assert_eq!(current.activity.transactions.committed, 3);
+        assert_eq!(current.processes[0].activity.transactions.committed, 2);
+        assert_eq!(current.confirming, 0);
+        assert_eq!(current.oldest_pending_age_seconds, 0.);
+        assert!(!stats.prometheus().contains(&"02".repeat(32)));
+    }
+
+    #[test]
+    fn zero_backlog_is_distinct_from_absent_partial_expired_and_stalled_samples() {
+        let stats = DaemonStats::new();
+        let mut report = healthy_tick();
+        let mut sample = BacklogSample {
+            completed_at: Instant::now(),
+            sampled_at_ms: 12345,
+            counts: BTreeMap::from([([1; 32], 0)]),
+        };
+        stats.observe_with_backlog(&report, Some(&sample));
+        assert_eq!(stats.snapshot().intentions_backlog, Some(0));
+        assert!(stats
+            .prometheus()
+            .contains("cid_backend_intentions_backlog 0\n"));
+        report
+            .processes
+            .insert([2; 32], report.processes[&[1; 32]].clone());
+        stats.observe_with_backlog(&report, Some(&sample));
+        assert_eq!(stats.snapshot().intentions_backlog, None);
+
+        sample.counts.insert([2; 32], 17);
+        stats.observe_with_backlog(&report, Some(&sample));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.intentions_backlog, Some(17));
+        assert_eq!(snapshot.backlog_sampled_at, Some(12345));
+        assert_eq!(snapshot.processes[0].intentions_backlog, Some(0));
+        assert_eq!(snapshot.processes[1].intentions_backlog, Some(17));
+        assert!(stats
+            .prometheus()
+            .contains("cid_backend_backlog_available 1\n"));
+
+        stats.state.lock().unwrap().updated_at -= DEFAULT_TICK_TIMEOUT;
+        assert_eq!(stats.snapshot().intentions_backlog, None);
+        sample.completed_at -= BACKLOG_MIN_TTL;
+        let slow = DaemonStats::with_timing(Duration::from_secs(120), DEFAULT_TICK_TIMEOUT);
+        slow.observe_with_backlog(&report, Some(&sample));
+        assert_eq!(slow.snapshot().intentions_backlog, Some(17));
+        for unavailable in [Some(&sample), None] {
+            stats.observe_with_backlog(&report, unavailable);
+            let snapshot = stats.snapshot();
+            assert!(snapshot.ready);
+            assert_eq!(snapshot.intentions_backlog, None);
+            assert_eq!(snapshot.backlog_sampled_at, None);
+            assert!(snapshot
+                .processes
+                .iter()
+                .all(|p| p.intentions_backlog.is_none()));
+            let metrics = stats.prometheus();
+            assert!(metrics.contains("cid_backend_backlog_available 0\n"));
+            assert!(!metrics.contains("intentions_backlog"));
+        }
+    }
+
+    #[test]
+    fn rpc_series_update_between_ticks_without_changing_health() {
+        use crate::rpc_metrics::Endpoint;
+        let stats = DaemonStats::new();
+        stats.observe(&healthy_tick());
+        let rpc = stats.rpc_metrics();
+        rpc.observe(
+            Endpoint::Node,
+            "get_transaction",
+            Duration::from_millis(50),
+            false,
+        );
+        rpc.observe(
+            Endpoint::Node,
+            "get_transaction",
+            Duration::from_millis(100),
+            true,
+        );
+        let s = stats.snapshot();
+        assert!(s.ready);
+        assert_eq!(
+            (s.rpc.requests, s.rpc.errors, s.rpc.error_ratio),
+            (2, 1, 0.5)
+        );
+        assert_eq!(s.ticks, 1);
+        let metrics = stats.prometheus();
+        assert!(metrics.contains(
+            "cid_backend_rpc_error_ratio{endpoint=\"node\",method=\"get_transaction\"} 0.5\n"
+        ));
+        assert!(metrics.contains("cid_backend_rpc_request_duration_seconds_count{endpoint=\"node\",method=\"get_transaction\"} 2\n"));
     }
 
     #[test]

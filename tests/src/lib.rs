@@ -55,6 +55,7 @@ fn monitoring_guide_references_current_daemon_and_worker_events() {
     let guide = include_str!("../../docs/observability.md");
     let sources = [
         include_str!("../../crates/cid-backend-daemon/src/main.rs"),
+        include_str!("../../crates/cid-backend-daemon/src/backlog.rs"),
         include_str!("../../crates/cid-backend-core/src/digest_loop.rs"),
         include_str!("../../crates/cid-backend-core/src/process.rs"),
         include_str!("../../crates/cid-backend-core/src/process_batch.rs"),

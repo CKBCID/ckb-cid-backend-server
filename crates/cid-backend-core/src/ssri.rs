@@ -1,14 +1,12 @@
 use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
-use cid_intention_filter::{
-    decode_table, encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell,
-    Order,
-};
+use cid_intention_filter::{encode_intention_list, BatchPlan, HandleRequest, IntentionCell};
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
 use ckb_types::packed::{CellDep, Script};
 use ckb_types::prelude::*;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -54,6 +52,62 @@ impl fmt::Display for SsriError {
 }
 
 impl std::error::Error for SsriError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsriStage {
+    NewContext,
+    Batch,
+    Handle,
+    Assemble,
+}
+
+/// Sparse counters with a fixed vocabulary. Never expose guest error text or
+/// arbitrary exit codes as metric labels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsriFailures(BTreeMap<(&'static str, &'static str), u64>);
+
+impl SsriFailures {
+    pub fn record(&mut self, stage: SsriStage, error: &SsriError) {
+        let reason = match error {
+            SsriError::MethodNotFound => "method_not_found",
+            SsriError::Incompatible(STATE_CAPACITY_INSUFFICIENT) => "exit_37",
+            SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID) => "exit_41",
+            SsriError::Incompatible(_) => "incompatible",
+            SsriError::Unusable(_) => "unusable",
+            SsriError::ContextTooLarge => "context_too_large",
+        };
+        self.increment(stage, reason);
+    }
+
+    pub fn record_invalid_plan(&mut self) {
+        self.increment(SsriStage::Batch, "invalid_plan");
+    }
+
+    fn increment(&mut self, stage: SsriStage, reason: &'static str) {
+        let stage = match stage {
+            SsriStage::NewContext => "new_context",
+            SsriStage::Batch => "batch",
+            SsriStage::Handle => "handle",
+            SsriStage::Assemble => "assemble",
+        };
+        let count = self.0.entry((stage, reason)).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (&labels, &delta) in &other.0 {
+            let count = self.0.entry(labels).or_default();
+            *count = count.saturating_add(delta);
+        }
+    }
+
+    /// Nonzero counts as (stage, reason, failures) in stable label order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str, u64)> + '_ {
+        self.0
+            .iter()
+            .map(|(&(stage, reason), &count)| (stage, reason, count))
+    }
+}
 
 pub fn map_executor_error(err: ExecutorError) -> SsriError {
     match err {
@@ -234,12 +288,19 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
     mut context: Vec<u8>,
     intentions: &[ScannedIntention],
     handle_size: u32,
+    failures: &mut SsriFailures,
 ) -> Result<HandleFeed, SsriError> {
+    // Record at the point of failure so a later abort cannot discard earlier
+    // failed chunks, and returning last_error never adds an extra failure.
+    let mut record_error = |error| {
+        failures.record(SsriStage::Handle, &error);
+        error
+    };
     if handle_size == 0 {
-        return Err(SsriError::Unusable("handle_size is 0".into()));
+        return Err(record_error(SsriError::Unusable("handle_size is 0".into())));
     }
     if context.len() > SSRI_HANDLE_ARGV_BUDGET {
-        return Err(SsriError::ContextTooLarge);
+        return Err(record_error(SsriError::ContextTooLarge));
     }
     let size = handle_size as usize;
     let mut any_handled = false;
@@ -251,8 +312,9 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
         let mut end = hard_end;
         loop {
             let wire: Vec<_> = intentions[i..end].iter().map(intention_wire_cell).collect();
-            let intentions_bytes = encode_intention_list(&wire)
-                .map_err(|e| SsriError::Unusable(format!("encode intentions: {e:?}")))?;
+            let intentions_bytes = encode_intention_list(&wire).map_err(|e| {
+                record_error(SsriError::Unusable(format!("encode intentions: {e:?}")))
+            })?;
             if context.len().saturating_add(intentions_bytes.len()) <= SSRI_HANDLE_ARGV_BUDGET {
                 let request = HandleRequest {
                     context: context.clone(),
@@ -261,7 +323,7 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
                 match ssri.handle_live(rpc.clone(), binary, &request) {
                     Ok(next) => {
                         if next.len() > SSRI_HANDLE_ARGV_BUDGET {
-                            return Err(SsriError::ContextTooLarge);
+                            return Err(record_error(SsriError::ContextTooLarge));
                         }
                         context = next;
                         any_handled = true;
@@ -274,7 +336,7 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
                             %error,
                         );
                         skipped += end - i;
-                        last_error = Some(error);
+                        last_error = Some(record_error(error));
                     }
                 }
                 i = end;
@@ -359,7 +421,35 @@ pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
 mod tests {
     use super::*;
     use crate::host_query::no_rpc;
+    use cid_intention_filter::{decode_table, encode_table, Order};
     use cid_process_executor::ExecutorError;
+
+    #[test]
+    fn failure_labels_are_bounded_and_merge_by_stage_and_reason() {
+        let mut counts = SsriFailures::default();
+        counts.record(SsriStage::NewContext, &SsriError::MethodNotFound);
+        counts.record(SsriStage::Batch, &SsriError::Unusable("vm detail".into()));
+        counts.record_invalid_plan();
+        let mut worker = SsriFailures::default();
+        worker.record(SsriStage::Handle, &SsriError::ContextTooLarge);
+        for code in [21, 37, 41, -3] {
+            worker.record(SsriStage::Assemble, &SsriError::Incompatible(code));
+        }
+        counts.merge(&worker);
+        counts.merge(&worker);
+        assert_eq!(
+            counts.iter().collect::<Vec<_>>(),
+            [
+                ("assemble", "exit_37", 2),
+                ("assemble", "exit_41", 2),
+                ("assemble", "incompatible", 4),
+                ("batch", "invalid_plan", 1),
+                ("batch", "unusable", 1),
+                ("handle", "context_too_large", 2),
+                ("new_context", "method_not_found", 1),
+            ]
+        );
+    }
 
     #[test]
     fn maps_incompatible_vs_unusable() {
@@ -524,6 +614,7 @@ mod tests {
             context.clone(),
             &[intent.clone(), below_minimum],
             plan.handle_size,
+            &mut SsriFailures::default(),
         )
         .expect("handle rejects below-minimum without aborting the chunk")
         .context;
@@ -535,6 +626,7 @@ mod tests {
             context,
             std::slice::from_ref(&intent),
             plan.handle_size,
+            &mut SsriFailures::default(),
         )
         .expect("Process.handle accepts valid Intention")
         .context;
@@ -594,6 +686,7 @@ mod tests {
             EmbeddedSsri.new_context(&bin).unwrap(),
             std::slice::from_ref(&process_beneficiary),
             plan.handle_size,
+            &mut SsriFailures::default(),
         )
         .expect("handle may accept then assemble rejects")
         .context;
@@ -823,6 +916,7 @@ mod tests {
         let host = GrowingContextHost {
             calls: AtomicUsize::new(0),
         };
+        let mut failures = SsriFailures::default();
         let err = handle_intentions(
             &host,
             no_rpc(),
@@ -830,9 +924,14 @@ mod tests {
             vec![],
             &[make_intent(0), make_intent(1)],
             1,
+            &mut failures,
         )
         .expect_err("oversized context returned by handle must abort with ContextTooLarge");
         assert_eq!(err, SsriError::ContextTooLarge);
+        assert_eq!(
+            failures.iter().collect::<Vec<_>>(),
+            [("handle", "context_too_large", 1)]
+        );
         assert_eq!(
             host.calls.load(Ordering::SeqCst),
             1,

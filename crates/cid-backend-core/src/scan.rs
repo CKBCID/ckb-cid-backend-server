@@ -1,5 +1,5 @@
-use crate::host_query::{HostQueryRpc, IndexedLiveCell};
-use crate::rpc::{LiveCell, Rpc, RpcError};
+use crate::host_query::{HostQueryRpc, DEFAULT_HOST_QUERY_PAGE_LIMIT};
+use crate::rpc::{out_point_key, LiveCell, Rpc, RpcError};
 use cid_intention_filter::{
     intention_belongs_to_process, intention_process_type_id, IntentionRouteError, Order,
 };
@@ -9,7 +9,8 @@ use cid_protocol::{CidArgs, Script as CidScript};
 use ckb_types::core::ScriptHashType;
 use ckb_types::packed::{OutPoint, Script};
 use ckb_types::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct ScannedIntention {
@@ -119,8 +120,6 @@ pub fn scan_intentions_multi<R: Rpc>(
     rpc: &R,
     identities: &[([u8; 32], ScriptHashType)],
 ) -> Result<Vec<ScannedIntention>, RpcError> {
-    use crate::rpc::out_point_key;
-    use std::collections::HashSet;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (code_hash, hash_type) in identities {
@@ -132,6 +131,111 @@ pub fn scan_intentions_multi<R: Rpc>(
         }
     }
     Ok(out)
+}
+
+fn cid_search_key(
+    cid_code_hash: &[u8; 32],
+    hash_type: ScriptHashType,
+    with_data: bool,
+) -> Result<Vec<u8>, RpcError> {
+    let key = SearchKey {
+        script: HqScript {
+            code_hash: *cid_code_hash,
+            hash_type: hash_type as u8,
+            args: vec![],
+        },
+        script_type: ScriptType::Lock,
+        script_search_mode: None,
+        filter: None,
+        with_data: Some(with_data),
+        group_by_transaction: None,
+    };
+    serde_molecule::to_vec(&key, false)
+        .map_err(|e| RpcError::Unavailable(format!("search key encode: {e}")))
+}
+
+// At 50 cells per page, inspect at most 100,000 raw cells, plus one empty
+// terminal page. Bound memory for opaque indexer cursors independently.
+const MAX_BACKLOG_PAGES: usize = 2_000;
+const MAX_BACKLOG_CURSOR_BYTES: usize = 8 * 1024 * 1024;
+// A blocking request already in progress may finish later. Discard its result.
+const BACKLOG_TIME_BUDGET: Duration = Duration::from_secs(60);
+
+/// One independent ascending pass over live CID cells, without cell data.
+/// Includes registered Processes with zero matches. The caller must subtract
+/// in-flight outpoints. Never advance a worker cursor or return a partial sample.
+pub fn scan_backlog<R: HostQueryRpc>(
+    rpc: &R,
+    cid_code_hash: &[u8; 32],
+    hash_type: ScriptHashType,
+    registered: &BTreeSet<[u8; 32]>,
+) -> Result<BTreeMap<[u8; 32], HashSet<Vec<u8>>>, RpcError> {
+    if registered.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let started = Instant::now();
+    let key = cid_search_key(cid_code_hash, hash_type, false)?;
+    let mut owners = HashMap::new();
+    let mut cursor = Vec::new();
+    let mut seen = HashSet::new();
+    let mut remaining = MAX_BACKLOG_CURSOR_BYTES;
+    let limit = DEFAULT_HOST_QUERY_PAGE_LIMIT;
+    loop {
+        if started.elapsed() >= BACKLOG_TIME_BUDGET {
+            return Err(RpcError::Unavailable("backlog scan timed out".into()));
+        }
+        let (page, next) = rpc.get_cells_page(&key, Order::Asc.as_u64(), limit, &cursor)?;
+        if page.len() > limit as usize || (page.is_empty() && !next.is_empty()) {
+            return Err(RpcError::Unavailable("invalid backlog page size".into()));
+        }
+        // A missing last_cursor is also decoded as empty. A full page alone
+        // cannot establish that the indexer returned the entire live set.
+        if page.len() == limit as usize && next.is_empty() {
+            return Err(RpcError::Unavailable(
+                "full backlog page without cursor".into(),
+            ));
+        }
+        if seen.len() == MAX_BACKLOG_PAGES && !page.is_empty() {
+            return Err(RpcError::Unavailable("backlog page budget exceeded".into()));
+        }
+        for indexed in page {
+            let Some(item) = decode_one(&indexed.cell) else {
+                continue;
+            };
+            let hash = item.args.process_type_hash;
+            if item.lock_hash_type != hash_type
+                || !registered.contains(&hash)
+                || !item.has_supported_user_lock()
+                || item.belongs_to_process(cid_code_hash, &hash).is_err()
+            {
+                continue;
+            }
+            let previous = owners.insert(out_point_key(&item.out_point), hash);
+            if previous.is_some_and(|other| other != hash) {
+                return Err(RpcError::Unavailable(
+                    "conflicting backlog outpoint owners".into(),
+                ));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(next.len())
+            .ok_or_else(|| RpcError::Unavailable("backlog cursor budget exceeded".into()))?;
+        if !seen.insert(next.clone()) {
+            return Err(RpcError::Unavailable("repeated backlog cursor".into()));
+        }
+        cursor = next;
+    }
+    if started.elapsed() >= BACKLOG_TIME_BUDGET {
+        return Err(RpcError::Unavailable("backlog scan timed out".into()));
+    }
+    let mut backlog: BTreeMap<_, _> = registered.iter().map(|&h| (h, HashSet::new())).collect();
+    for (outpoint, hash) in owners {
+        backlog.entry(hash).or_default().insert(outpoint);
+    }
+    Ok(backlog)
 }
 
 /// Result of a cursor-based Intention feed for one Process.
@@ -163,20 +267,7 @@ pub fn scan_intentions_for_process<R: HostQueryRpc>(
             ..IntentionFeed::default()
         });
     }
-    let key = SearchKey {
-        script: HqScript {
-            code_hash: *cid_code_hash,
-            hash_type: hash_type as u8,
-            args: vec![],
-        },
-        script_type: ScriptType::Lock,
-        script_search_mode: None,
-        filter: None,
-        with_data: Some(true),
-        group_by_transaction: None,
-    };
-    let key_bytes = serde_molecule::to_vec(&key, false)
-        .map_err(|e| RpcError::Unavailable(format!("search key encode: {e}")))?;
+    let key_bytes = cid_search_key(cid_code_hash, hash_type, true)?;
     let order_u64 = order.as_u64();
     let mut cursor = after.to_vec();
     let mut items = Vec::new();
@@ -256,6 +347,7 @@ pub fn bucket_by_process_type_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_query::IndexedLiveCell;
     use crate::rpc::LiveCell;
     use cid_protocol::{CidArgs, Payload, Script as CidScript};
     use ckb_types::core::ScriptHashType;
@@ -337,9 +429,11 @@ mod tests {
         assert_eq!(buckets[1].1.len(), 1);
     }
 
+    #[derive(Default)]
     struct PageRpc {
         /// after-cursor → (page cells, next cursor)
         pages: std::collections::HashMap<Vec<u8>, (Vec<LiveCell>, Vec<u8>)>,
+        data_free_calls: std::cell::Cell<usize>,
     }
 
     impl HostQueryRpc for PageRpc {
@@ -357,16 +451,26 @@ mod tests {
         }
         fn get_cells_page(
             &self,
-            _: &[u8],
-            _: u64,
-            _: u32,
+            key: &[u8],
+            order: u64,
+            limit: u32,
             after: &[u8],
         ) -> Result<(Vec<IndexedLiveCell>, Vec<u8>), crate::rpc::RpcError> {
+            let key = crate::host_query::search_key_molecule_to_json(key)?;
+            if key["with_data"] == false {
+                assert_eq!(key["script_type"], "lock");
+                assert_eq!(key["script_search_mode"], "prefix");
+                assert_eq!(key["script"]["args"], "0x");
+                assert_eq!(key["script"]["hash_type"], "type");
+                assert_eq!(order, Order::Asc.as_u64());
+                assert_eq!(limit, DEFAULT_HOST_QUERY_PAGE_LIMIT);
+                self.data_free_calls.set(self.data_free_calls.get() + 1);
+            }
             let (cells, next) = self
                 .pages
                 .get(after)
                 .cloned()
-                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+                .ok_or_else(|| RpcError::Unavailable("missing mock page".into()))?;
             let page = cells
                 .into_iter()
                 .map(|cell| IndexedLiveCell {
@@ -377,6 +481,127 @@ mod tests {
                 .collect();
             Ok((page, next))
         }
+    }
+
+    #[test]
+    fn backlog_routes_all_registered_processes_once_and_deduplicates_only_outpoints() {
+        let a = [0x11; 32];
+        let b = [0x22; 32];
+        let idle = [0x33; 32];
+        let first = cell(1, cid_args(a));
+        let mut second = first.clone();
+        second.out_point = op(1).as_builder().index(1u32.pack()).build();
+        let mut unsupported = user_lock();
+        unsupported.hash_type = 4;
+        let bad_lock = CidArgs::new(a, unsupported, Payload::default())
+            .encode()
+            .unwrap();
+        let mut foreign = cell(6, cid_args(a));
+        let other_lock = foreign
+            .lock()
+            .as_builder()
+            .code_hash([0xff; 32].pack())
+            .build();
+        foreign.output = foreign.output.as_builder().lock(other_lock).build();
+        let cursor = b"opaque-indexer-cursor".to_vec();
+        let page_one = vec![
+            first.clone(),
+            cell(3, cid_args(b)),
+            cell(4, cid_args([0x44; 32])),
+        ];
+        let page_two = vec![
+            first.clone(),
+            second.clone(),
+            cell(5, bad_lock),
+            foreign,
+            cell(7, vec![]),
+        ];
+        let rpc = PageRpc {
+            pages: HashMap::from([
+                (vec![], (page_one, cursor.clone())),
+                (cursor, (page_two, vec![1])),
+                (vec![1], (vec![], vec![])),
+            ]),
+            ..Default::default()
+        };
+        let scan = |registered: &BTreeSet<[u8; 32]>| {
+            scan_backlog(&rpc, &[0xC1; 32], ScriptHashType::Type, registered).unwrap()
+        };
+        assert!(scan(&BTreeSet::new()).is_empty());
+        assert_eq!(rpc.data_free_calls.get(), 0);
+        let registered = BTreeSet::from([a, b, idle]);
+        let result = scan(&registered);
+        assert_eq!(rpc.data_free_calls.get(), 3);
+        assert_eq!(result.len(), 3);
+        assert_eq!(
+            result[&a],
+            HashSet::from([
+                out_point_key(&first.out_point),
+                out_point_key(&second.out_point)
+            ])
+        );
+        assert_eq!(result[&b], HashSet::from([out_point_key(&op(3))]));
+        assert!(result[&idle].is_empty());
+        assert_eq!(scan(&registered), result);
+        assert_eq!(rpc.data_free_calls.get(), 6);
+    }
+
+    #[test]
+    fn backlog_rejects_incomplete_or_inconsistent_scans() {
+        let a = [0x11; 32];
+        let b = [0x22; 32];
+        let first = cell(1, cid_args(a));
+        let limit = DEFAULT_HOST_QUERY_PAGE_LIMIT as usize;
+        let registered = BTreeSet::from([a, b]);
+        for (page, next, reason) in [
+            (vec![first.clone(); limit + 1], vec![3], "page size"),
+            (vec![first.clone(); limit], vec![], "without cursor"),
+            (vec![], vec![3], "page size"),
+            (vec![first.clone()], vec![1], "repeated"),
+            (vec![first.clone()], vec![3], "missing mock page"),
+            (
+                vec![first.clone()],
+                vec![0; MAX_BACKLOG_CURSOR_BYTES],
+                "cursor budget",
+            ),
+            (vec![cell(1, cid_args(b))], vec![], "conflicting"),
+        ] {
+            let rpc = PageRpc {
+                pages: HashMap::from([
+                    (vec![], (vec![first.clone()], vec![1])),
+                    (vec![1], (vec![first.clone()], vec![2])),
+                    (vec![2], (page, next)),
+                ]),
+                ..Default::default()
+            };
+            let error =
+                scan_backlog(&rpc, &[0xC1; 32], ScriptHashType::Type, &registered).unwrap_err();
+            assert!(
+                matches!(error, RpcError::Unavailable(ref msg) if msg.contains(reason)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backlog_bounds_even_a_stream_of_distinct_cursors_with_no_registered_matches() {
+        let hash = [0x11; 32];
+        let mut rpc = PageRpc::default();
+        let mut cursor = vec![];
+        for i in 1..=MAX_BACKLOG_PAGES {
+            let next = i.to_le_bytes().to_vec();
+            rpc.pages
+                .insert(cursor, (vec![cell(1, vec![])], next.clone()));
+            cursor = next;
+        }
+        let registered = BTreeSet::from([hash]);
+        rpc.pages.insert(cursor.clone(), (vec![], vec![]));
+        let complete = scan_backlog(&rpc, &[0xC1; 32], ScriptHashType::Type, &registered).unwrap();
+        assert!(complete[&hash].is_empty());
+        rpc.pages
+            .insert(cursor, (vec![cell(2, cid_args(hash))], vec![]));
+        let error = scan_backlog(&rpc, &[0xC1; 32], ScriptHashType::Type, &registered).unwrap_err();
+        assert!(matches!(error, RpcError::Unavailable(ref msg) if msg.contains("page budget")));
     }
 
     #[test]
@@ -394,6 +619,7 @@ mod tests {
                 (vec![2], (vec![cell(3, cid_args(process))], vec![3])),
                 (vec![3], (vec![cell(4, cid_args(process))], vec![])),
             ]),
+            ..Default::default()
         };
         let scan = |after: &[u8]| {
             scan_intentions_for_process(
@@ -414,6 +640,7 @@ mod tests {
         let second = scan(&first.next_cursor);
         assert_eq!(second.items[0].out_point, op(4));
         assert!(second.exhausted);
+        assert_eq!(rpc.data_free_calls.get(), 0);
     }
 
     #[test]
@@ -425,6 +652,7 @@ mod tests {
                 b"stuck".to_vec(),
                 (vec![cell(1, cid_args(process))], b"stuck".to_vec()),
             )]),
+            ..Default::default()
         };
         let err = scan_intentions_for_process(
             &rpc,

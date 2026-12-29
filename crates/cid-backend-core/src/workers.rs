@@ -715,6 +715,7 @@ mod tests {
             w.submit.pending.insert(
                 vec![0x01],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,
@@ -742,6 +743,7 @@ mod tests {
             w.submit.pending.insert(
                 vec![0x99],
                 crate::submit::PendingTx {
+                    submitted_at: std::time::Instant::now(),
                     consumed: vec![],
                     created: vec![],
                     seen_committed: false,

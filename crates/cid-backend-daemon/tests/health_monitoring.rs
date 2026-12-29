@@ -1,6 +1,7 @@
 //! Exercise the daemon's actual health listener independently of its RPC thread.
 
 use cid_backend_core::{ProcessRegistration, ProcessRegistry};
+use cid_protocol::{CidArgs, Payload, Script};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -44,7 +45,7 @@ fn reply(mut socket: TcpStream, result: Value) {
 
 // Let the caller hold the next tip request open. Between tips the indexer
 // successfully returns an empty set for both Process code and state lookups.
-fn next_tip(listener: &TcpListener) -> TcpStream {
+fn next_tip(listener: &TcpListener, backlog_cell: &Value) -> TcpStream {
     wait_for(|| {
         let (socket, _) = listener.accept().ok()?;
         socket.set_nonblocking(false).unwrap();
@@ -66,7 +67,14 @@ fn next_tip(listener: &TcpListener) -> TcpStream {
         match request["method"].as_str() {
             Some("get_tip_block_number") => Some(socket),
             Some("get_cells") => {
-                reply(socket, json!({"objects": [], "last_cursor": "0x"}));
+                let key = &request["params"][0];
+                let objects = if key["with_data"] == false && key["script_type"] == "lock" {
+                    // One live Intention listed twice, without output_data.
+                    json!([backlog_cell, backlog_cell])
+                } else {
+                    json!([])
+                };
+                reply(socket, json!({"objects": objects, "last_cursor": "0x"}));
                 None
             }
             other => panic!("unexpected RPC {other:?}"),
@@ -90,6 +98,29 @@ fn unresolved_process_and_stalled_tick_have_distinct_health_and_recover() {
         code_type_id: None,
     };
     let hash = format!("0x{}", hex::encode(registration.identity_type_hash()));
+    let lock_args = CidArgs::new(
+        registration.identity_type_hash(),
+        Script {
+            code_hash: [0x42; 32],
+            hash_type: 1,
+            args: vec![1],
+        },
+        Payload { data: vec![0xaa] },
+    )
+    .encode()
+    .unwrap();
+    let cell = json!({
+        "out_point": {"tx_hash": format!("0x{}", "52".repeat(32)), "index": "0x0"},
+        "output": {
+            "capacity": "0x2540be400",
+            "type": null,
+            "lock": {
+                "code_hash": format!("0x{}", "11".repeat(32)),
+                "hash_type": "type",
+                "args": format!("0x{}", hex::encode(lock_args))
+            }
+        }
+    });
     ProcessRegistry::open(fixture.dir.join("registry.json"), 1)
         .unwrap()
         .register(registration)
@@ -127,10 +158,15 @@ fn unresolved_process_and_stalled_tick_have_distinct_health_and_recover() {
     };
     let stats = || get("/stats").into_json::<Value>().unwrap();
 
-    reply(next_tip(&rpc), json!("0x2a"));
-    let blocked = next_tip(&rpc);
+    reply(next_tip(&rpc, &cell), json!("0x2a"));
+    let blocked = next_tip(&rpc, &cell);
     let first = stats();
     assert_eq!(first["ticks"], 1);
+    assert!(first["rpc"]["requests"].as_u64().unwrap() >= 2);
+    assert_eq!(first["rpc"]["errors"], 0);
+    assert_eq!(first["rpc"]["error_ratio"], 0.0);
+    assert_eq!(first["transactions"]["settled"], 0);
+    assert_eq!(first["ssri_failures"], json!({}));
     assert_eq!(first["stale"], false);
     assert_eq!(first["ready"], false);
     assert_eq!(first["processes"][0]["process_type_hash"], hash);
@@ -138,6 +174,12 @@ fn unresolved_process_and_stalled_tick_have_distinct_health_and_recover() {
     assert_eq!(get("/healthz").status(), 200);
     assert_eq!(get("/readyz").status(), 503);
     let metrics = get("/metrics").into_string().unwrap();
+    assert!(metrics.contains(
+        "cid_backend_rpc_requests_total{endpoint=\"node\",method=\"get_tip_block_number\"} 1\n"
+    ));
+    assert!(metrics.contains(
+        "cid_backend_rpc_request_duration_seconds_count{endpoint=\"indexer\",method=\"get_cells\"}"
+    ));
     assert!(
         metrics
             .lines()
@@ -153,9 +195,17 @@ fn unresolved_process_and_stalled_tick_have_distinct_health_and_recover() {
     assert_eq!(stats()["ticks"], 1);
 
     reply(blocked, json!("0x2b"));
-    let _next = next_tip(&rpc);
+    let _next = next_tip(&rpc, &cell);
     let recovered = stats();
     assert_eq!(recovered["ticks"], 2);
+    assert_eq!(recovered["intentions_backlog"], 1);
+    assert_eq!(recovered["processes"][0]["intentions_backlog"], 1);
+    assert!(recovered["backlog_sampled_at"].is_u64());
+    let metrics = get("/metrics").into_string().unwrap();
+    assert!(metrics.contains("cid_backend_intentions_backlog 1\n"));
+    assert!(metrics.contains(&format!(
+        "cid_backend_process_intentions_backlog{{process_type_hash=\"{hash}\"}} 1\n"
+    )));
     assert_eq!(recovered["stale"], false);
     assert_eq!(get("/healthz").status(), 200);
     assert_eq!(get("/readyz").status(), 503);

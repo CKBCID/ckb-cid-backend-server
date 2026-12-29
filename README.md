@@ -246,6 +246,10 @@ before startup. `/healthz` detects a stalled digest loop. `/readyz` also
 requires a successful scan and at least one worker, with every worker
 healthy. Empty scans on healthy workers are fine. Use `/stats` for the
 readiness reason and per-Process state, and `/metrics` for Prometheus.
+Both expose RPC latency and errors, transaction outcomes and confirmation
+times, SSRI failure categories and the Intention backlog. Monitoring adds
+a periodic background Indexer scan for the backlog. A missing sample is
+reported as unavailable. See the [metric definitions and queries](docs/observability.md#rpc).
 
 Set `observe.tick_timeout_secs` or `CID_TICK_TIMEOUT_SECS` to allow enough
 time for one round (default 60 seconds). The daemon allows the normal

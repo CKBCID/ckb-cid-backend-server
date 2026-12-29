@@ -11,7 +11,8 @@ use crate::rpc::{LiveCell, Rpc, RpcError};
 use crate::scan::ScannedIntention;
 use crate::ssri::{
     draft_cell_deps_for_batch, draft_cells_for_feed, handle_intentions, intention_draft_cell,
-    SsriError, SsriHost, PROCESS_LOCK_ARGS_INVALID, STATE_CAPACITY_INSUFFICIENT,
+    SsriError, SsriFailures, SsriHost, SsriStage, PROCESS_LOCK_ARGS_INVALID,
+    STATE_CAPACITY_INSUFFICIENT,
 };
 use crate::submit::{dry_run_gate, submit_execution, transaction_fingerprint, DryRunGate};
 use crate::type_id::TYPE_ID_CODE_HASH;
@@ -64,6 +65,13 @@ pub struct BatchReportDelta {
     pub submitted: usize,
     pub skipped: usize,
     pub conflicts: usize,
+    /// Newly observed permanent dry-run and submission rejections.
+    pub rejected: usize,
+    /// Temporary pool policy failures, e.g. minimum fee changes.
+    pub policy_rejected: usize,
+    /// Sends with unknown admission, tracked under the local transaction hash.
+    pub ambiguous: usize,
+    pub ssri_failures: SsriFailures,
     pub last_error: Option<String>,
 }
 
@@ -191,6 +199,7 @@ where
         params.initial_context.clone(),
         batch,
         params.plan.handle_size,
+        &mut report.ssri_failures,
     ) {
         Ok(feed) => feed,
         Err(SsriError::ContextTooLarge) => {
@@ -237,7 +246,10 @@ where
     }
 
     let cells = draft_cells_for_feed(batch, process);
-    let assembled = match ssri.assemble_live(rpc.clone(), &process.binary, &context, &cells, tip) {
+    let assembled = match ssri
+        .assemble_live(rpc.clone(), &process.binary, &context, &cells, tip)
+        .inspect_err(|error| report.ssri_failures.record(SsriStage::Assemble, error))
+    {
         Ok(None) => {
             tracing::info!(target: LOG_TARGET, event = "assemble.none",
                 process_type_hash = %hex_pref(&hash), fed = batch.len());
@@ -377,6 +389,7 @@ fn submit_digest<R: Rpc>(
         DryRunGate::Rejected(m) => {
             let mut worker = state.lock().expect("process worker state");
             worker.submit.rejected_combos.insert(fp);
+            report.rejected += 1;
             report.last_error = Some(format!("dry-run rejected: {m}"));
             return None;
         }
@@ -386,6 +399,7 @@ fn submit_digest<R: Rpc>(
             return None;
         }
         DryRunGate::Skip(RpcError::PoolPolicyRejected(m)) => {
+            report.policy_rejected += 1;
             report.last_error = Some(format!("dry-run pool policy rejected: {m}"));
             return None;
         }
@@ -429,14 +443,19 @@ fn submit_digest<R: Rpc>(
         }
         Err(RpcError::SubmitRejected(m)) => {
             worker.submit.rejected_combos.insert(fp);
+            report.rejected += 1;
             report.last_error = Some(format!("submit rejected: {m}"));
             None
         }
         Err(RpcError::PoolPolicyRejected(m)) => {
+            report.policy_rejected += 1;
             report.last_error = Some(format!("submit pool policy rejected: {m}"));
             None
         }
         Err(e) => {
+            if matches!(e, RpcError::Unavailable(_)) {
+                report.ambiguous += 1;
+            }
             report.last_error = Some(format!("submit failed: {e}"));
             report.skipped += batch.len();
             Some(BatchOutcome::RetryLater)
