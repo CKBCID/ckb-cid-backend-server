@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cid_backend_core::ssri::{encode_handle_result, SsriError, SsriHost, HANDLE_ASSEMBLE_CONTINUE};
 use cid_backend_core::type_id::TYPE_ID_CODE_HASH;
@@ -34,7 +34,8 @@ pub struct ScriptedSsri {
     pub seen_binaries: Mutex<Vec<Vec<u8>>>,
     assemble_on_handle: Option<usize>,
     assemble_value: u8,
-    handle_calls: Mutex<usize>,
+    pub handle_calls: Arc<Mutex<usize>>,
+    pub assemble_calls: Mutex<usize>,
 }
 
 pub enum Mode {
@@ -60,7 +61,8 @@ impl ScriptedSsri {
             seen_binaries: Mutex::new(Vec::new()),
             assemble_on_handle: None,
             assemble_value: HANDLE_ASSEMBLE_CONTINUE,
-            handle_calls: Mutex::new(0),
+            handle_calls: Arc::default(),
+            assemble_calls: Mutex::new(0),
         }
     }
 
@@ -221,6 +223,7 @@ impl SsriHost for ScriptedSsri {
         host: MockHost,
     ) -> Result<Option<AssembledTx>, SsriError> {
         self.note_binary(binary);
+        *self.assemble_calls.lock().unwrap() += 1;
         let ctx: ScriptContext = if context.is_empty() {
             ScriptContext::default()
         } else {

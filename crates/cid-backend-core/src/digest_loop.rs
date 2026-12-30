@@ -243,6 +243,11 @@ pub struct TickReport {
 
 pub trait Clock {
     fn sleep(&self, duration: Duration);
+
+    /// Monotonic time source for the scan budget on the Process worker thread.
+    fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+        Arc::new(Instant::now)
+    }
 }
 
 pub struct NopClock;
@@ -1137,6 +1142,7 @@ where
             self.config.cid_code_hash,
             self.config.hash_type,
             self.config.tick_scan_limits(),
+            self.clock.scan_clock(),
             self.worker_cmds.clone(),
         ) {
             Ok(()) => {}

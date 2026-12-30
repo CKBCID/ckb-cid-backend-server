@@ -366,7 +366,7 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
                 };
                 match ssri.handle_live(rpc.clone(), binary, &request) {
                     Ok(next) => {
-                        let result = decode_handle_result(&next).map_err(|e| record_error(e))?;
+                        let result = decode_handle_result(&next).map_err(&mut record_error)?;
                         if result.assemble != HANDLE_ASSEMBLE_CONTINUE
                             && result.assemble != HANDLE_ASSEMBLE_NOW
                         {

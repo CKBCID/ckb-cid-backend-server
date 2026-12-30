@@ -9,8 +9,11 @@ mod tests {
     };
     use crate::scripted_ssri::{Mode, ScriptedSsri};
     use cid_backend_core::rpc::script_hash32;
-    use cid_backend_core::HANDLE_ASSEMBLE_NOW;
+    use cid_backend_core::scan::{decode_cells, intention_scan_bytes};
+    use cid_backend_core::{Clock, DigestLoop, HANDLE_ASSEMBLE_NOW};
     use ckb_types::prelude::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     fn setup(n_intentions: u8) -> FakeRpc {
         let rpc = FakeRpc::new();
@@ -111,6 +114,60 @@ mod tests {
             5
         );
         assert_eq!(fed_outpoints(loop_.ssri()).len(), 2);
+    }
+
+    fn assert_capped_ticks<C: Clock>(mut loop_: DigestLoop<FakeRpc, C, ScriptedSsri>) {
+        for last in [2, 4] {
+            let report = loop_.tick();
+            assert_eq!(report.scanned, 2, "{:?}", report.last_error);
+            assert_eq!(report.submitted, 0);
+            assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 0);
+            let expected: Vec<_> = (1..=last)
+                .map(|i| out_point(i, 0).as_slice().to_vec())
+                .collect();
+            assert_eq!(fed_outpoints(loop_.ssri()), expected);
+        }
+    }
+
+    #[test]
+    fn time_cap_skips_assembly_and_resumes_at_next_page() {
+        // Each successful handle advances the worker clock by exactly one budget.
+        struct HandleClock(Arc<Mutex<usize>>);
+        impl Clock for HandleClock {
+            fn sleep(&self, _: Duration) {}
+
+            fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+                let calls = self.0.clone();
+                let start = Instant::now();
+                Arc::new(move || start + Duration::from_secs(*calls.lock().unwrap() as u64))
+            }
+        }
+
+        let ssri = ScriptedSsri::mimic((2, 2));
+        let clock = HandleClock(ssri.handle_calls.clone());
+        let mut config = default_loop_config();
+        config.tick_scan_page_limit = 2;
+        config.tick_scan_time_budget = Duration::from_secs(1);
+        let mut loop_ = DigestLoop::new(setup(5), clock, ssri, config);
+        crate::helpers::register_fixture(&mut loop_, 2);
+        assert_capped_ticks(loop_);
+    }
+
+    #[test]
+    fn memory_cap_skips_assembly_and_resumes_at_next_page() {
+        let rpc = setup(5);
+        let mut config = default_loop_config();
+        config.tick_scan_page_limit = 2;
+        // All fixture Intentions are the same size. Allow exactly one full page.
+        let item =
+            distinct_intention_cell(1, script_hash32(&process_type_script(2)), 100_0000_0000);
+        config.tick_scan_max_memory_bytes = 2 * intention_scan_bytes(&decode_cells(vec![item])[0]);
+        assert_capped_ticks(loop_with_resolver(
+            rpc,
+            ScriptedSsri::mimic((2, 2)),
+            config,
+            2,
+        ));
     }
 
     #[test]

@@ -96,6 +96,7 @@ pub(crate) struct ProcessBatchParams<'a> {
     pub cid_code_hash: [u8; 32],
     pub hash_type: ScriptHashType,
     pub scan_limits: TickScanLimits,
+    pub scan_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     pub commands: Option<Arc<WorkerCommands>>,
 }
 
@@ -381,7 +382,6 @@ struct TickScanHandle {
     incomplete: bool,
     scanned: usize,
     skipped: usize,
-    handle_skipped: usize,
     last_error: Option<SsriError>,
     next_cursor: Vec<u8>,
     exhausted: bool,
@@ -402,7 +402,7 @@ where
     R: Rpc + HostQueryRpc + Send + Sync + 'static,
     S: SsriHost,
 {
-    let started = Instant::now();
+    let started = (params.scan_clock)();
     let limits = params.scan_limits;
     let start_cursor = {
         let worker = params.state.lock().expect("process worker state");
@@ -455,7 +455,6 @@ where
     let mut fed = Vec::new();
     let mut scanned = 0usize;
     let mut skipped = 0usize;
-    let mut handle_skipped = 0usize;
     let mut memory = 0usize;
     let mut pages = 0usize;
     let mut any_handled = false;
@@ -466,7 +465,7 @@ where
 
     loop {
         if pages >= limits.max_pages
-            || started.elapsed() >= limits.time_budget
+            || (params.scan_clock)().duration_since(started) >= limits.time_budget
             || memory >= limits.max_memory_bytes
         {
             incomplete = true;
@@ -535,7 +534,6 @@ where
                 &mut report.ssri_failures,
             )
             .map_err(TickScanError::Handle)?;
-            handle_skipped += feed.skipped;
             skipped += feed.skipped;
             if feed.last_error.is_some() {
                 last_error = feed.last_error;
@@ -571,7 +569,9 @@ where
             break;
         }
         cursor = page.next_cursor;
-        if started.elapsed() >= limits.time_budget || pages >= limits.max_pages {
+        if (params.scan_clock)().duration_since(started) >= limits.time_budget
+            || pages >= limits.max_pages
+        {
             incomplete = !exhausted;
             break;
         }
@@ -585,7 +585,6 @@ where
         incomplete,
         scanned,
         skipped,
-        handle_skipped,
         last_error,
         next_cursor: cursor,
         exhausted,

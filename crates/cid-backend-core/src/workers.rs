@@ -122,6 +122,7 @@ enum ProcessWorkerJob {
         cid_code_hash: [u8; 32],
         hash_type: ckb_types::core::ScriptHashType,
         scan_limits: TickScanLimits,
+        scan_clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
         commands: Option<Arc<WorkerCommands>>,
         reply: SyncSender<(BatchOutcome, BatchReportDelta)>,
     },
@@ -235,6 +236,7 @@ impl ProcessWorker {
         cid_code_hash: [u8; 32],
         hash_type: ckb_types::core::ScriptHashType,
         scan_limits: TickScanLimits,
+        scan_clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
         commands: Option<Arc<WorkerCommands>>,
     ) -> Result<(), StartBatchError> {
         if self
@@ -260,6 +262,7 @@ impl ProcessWorker {
                 cid_code_hash,
                 hash_type,
                 scan_limits,
+                scan_clock,
                 commands,
                 reply: reply_tx,
             })
@@ -329,6 +332,7 @@ fn worker_thread_main<R, S>(
                 cid_code_hash,
                 hash_type,
                 scan_limits,
+                scan_clock,
                 commands,
                 reply,
             } => {
@@ -365,6 +369,7 @@ fn worker_thread_main<R, S>(
                         cid_code_hash,
                         hash_type,
                         scan_limits,
+                        scan_clock,
                         commands,
                     },
                 );
