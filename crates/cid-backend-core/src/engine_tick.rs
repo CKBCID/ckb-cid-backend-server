@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests {
     use crate::host_query::no_rpc;
-    use crate::ssri::{handle_intentions, validate_batch_plan, SsriError, SsriFailures, SsriHost};
+    use crate::ssri::{
+        encode_handle_result, handle_intentions, validate_batch_plan, HandleResult, SsriError,
+        SsriFailures, SsriHost, HANDLE_ASSEMBLE_CONTINUE, HANDLE_ASSEMBLE_NOW,
+    };
     use cid_intention_filter::{BatchPlan, HandleRequest, Order};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload, Script as CidScript};
@@ -35,7 +38,10 @@ mod tests {
             self.chunks.lock().unwrap().push(request.intentions.len());
             let mut ctx = request.context.clone();
             ctx.extend_from_slice(&[request.intentions.len() as u8]);
-            Ok(ctx)
+            encode_handle_result(&HandleResult {
+                context: ctx,
+                assemble: HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
 
         fn assemble(
@@ -78,14 +84,12 @@ mod tests {
 
     #[test]
     fn rejects_zero_batch_plan_fields() {
-        assert!(matches!(
-            validate_batch_plan(&BatchPlan {
-                max_intentions: 0,
-                order: Order::Asc,
-                handle_size: 1,
-            }),
-            Err(SsriError::Unusable(_))
-        ));
+        validate_batch_plan(&BatchPlan {
+            max_intentions: 0,
+            order: Order::Asc,
+            handle_size: 1,
+        })
+        .expect("max_intentions is not a tick scan cap");
         assert!(matches!(
             validate_batch_plan(&BatchPlan {
                 max_intentions: 4,
@@ -177,7 +181,10 @@ mod tests {
             }
             let mut ctx = request.context.clone();
             ctx.extend_from_slice(&[request.intentions.len() as u8]);
-            Ok(ctx)
+            encode_handle_result(&HandleResult {
+                context: ctx,
+                assemble: HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
 
         fn assemble(
@@ -232,5 +239,87 @@ mod tests {
         assert_eq!(feed.skipped, 5);
         assert_eq!(feed.last_error, Some(SsriError::Incompatible(21)));
         assert_eq!(feed.context, vec![0x01], "context must stay untouched");
+    }
+
+    struct AssembleFlagSsri {
+        assemble_on_call: usize,
+        assemble_value: u8,
+        calls: Mutex<usize>,
+        chunks: Mutex<Vec<usize>>,
+    }
+
+    impl SsriHost for AssembleFlagSsri {
+        fn new_context(&self, _: &[u8]) -> Result<Vec<u8>, SsriError> {
+            Ok(vec![0x01])
+        }
+
+        fn get_batch_plan(&self, _: &[u8]) -> Result<BatchPlan, SsriError> {
+            Ok(BatchPlan {
+                max_intentions: 5,
+                order: Order::Asc,
+                handle_size: 2,
+            })
+        }
+
+        fn handle(&self, _: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            self.chunks.lock().unwrap().push(request.intentions.len());
+            let mut ctx = request.context.clone();
+            ctx.extend_from_slice(&[request.intentions.len() as u8]);
+            let assemble = if *calls == self.assemble_on_call {
+                self.assemble_value
+            } else {
+                HANDLE_ASSEMBLE_CONTINUE
+            };
+            encode_handle_result(&HandleResult {
+                context: ctx,
+                assemble,
+            })
+        }
+
+        fn assemble(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: MockHost,
+        ) -> Result<Option<AssembledTx>, SsriError> {
+            Err(SsriError::Unusable("assemble not exercised".into()))
+        }
+    }
+
+    #[test]
+    fn early_assemble_flag_stops_further_handle_chunks() {
+        let ssri = AssembleFlagSsri {
+            assemble_on_call: 1,
+            assemble_value: HANDLE_ASSEMBLE_NOW,
+            calls: Mutex::new(0),
+            chunks: Mutex::new(Vec::new()),
+        };
+        let items: Vec<_> = (1..=5).map(scanned).collect();
+        let mut failures = SsriFailures::default();
+        let feed =
+            handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2, &mut failures).unwrap();
+        assert_eq!(*ssri.calls.lock().unwrap(), 1);
+        assert_eq!(*ssri.chunks.lock().unwrap(), vec![2]);
+        assert!(feed.assemble_now);
+        assert_eq!(feed.handled.len(), 2);
+        assert_eq!(feed.context, vec![0x01, 2]);
+    }
+
+    #[test]
+    fn invalid_assemble_value_is_an_error() {
+        let ssri = AssembleFlagSsri {
+            assemble_on_call: 1,
+            assemble_value: 2,
+            calls: Mutex::new(0),
+            chunks: Mutex::new(Vec::new()),
+        };
+        let items: Vec<_> = (1..=5).map(scanned).collect();
+        let mut failures = SsriFailures::default();
+        let err = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2, &mut failures)
+            .expect_err("assemble values other than 0 or 1 must fail");
+        assert!(matches!(err, SsriError::InvalidHandleResult(ref m) if m.contains("assemble=2")));
+        assert_eq!(*ssri.calls.lock().unwrap(), 1);
     }
 }

@@ -4,8 +4,8 @@ use crate::host_query::HostQueryRpc;
 use crate::process::{ProcessEntry, ProcessResolver, ResolvedProcess};
 use crate::process_batch::{BatchOutcome, BatchReportDelta};
 use crate::process_busy::ProcessBusyMap;
-use crate::rpc::{out_point_key, Rpc, RpcError, TxStatus};
-use crate::scan::{scan_intentions_for_process, ScannedIntention};
+use crate::rpc::{Rpc, RpcError, TxStatus};
+use crate::scan::TickScanLimits;
 use crate::ssri::{validate_batch_plan, SsriFailures, SsriHost, SsriStage};
 use crate::submit::{execution_code_key, SubmitState};
 use crate::type_id::TypeIdCodeDep;
@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 const LOG_TARGET: &str = "cid_backend";
 /// Default max molecule size for guest-assembled execution txs (512 KiB).
 pub const DEFAULT_MAX_ASSEMBLED_TX_BYTES: usize = 512 * 1024;
+pub const DEFAULT_TICK_SCAN_PAGE_LIMIT: u32 = 50;
+pub const DEFAULT_TICK_SCAN_MAX_PAGES: usize = 2_000;
+pub const DEFAULT_TICK_SCAN_TIME_BUDGET: Duration = Duration::from_secs(60);
+pub const DEFAULT_TICK_SCAN_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 fn hex_pref(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(2 + bytes.len() * 2);
@@ -54,6 +58,14 @@ pub struct LoopConfig {
     pub refund_policy: RefundPolicy,
     /// Max molecule bytes for `Process.assemble` passthrough txs.
     pub max_assembled_tx_bytes: usize,
+    /// Indexer page size for one digest-tick scan. `0` uses the default.
+    pub tick_scan_page_limit: u32,
+    /// Max indexer pages fetched in one tick before a safety stop.
+    pub tick_scan_max_pages: usize,
+    /// Wall-clock budget for one tick's scan+handle loop.
+    pub tick_scan_time_budget: Duration,
+    /// Max accumulated Intention bytes retained for assemble in one tick.
+    pub tick_scan_max_memory_bytes: usize,
 }
 
 impl LoopConfig {
@@ -66,6 +78,31 @@ impl LoopConfig {
             }
         }
         locks
+    }
+
+    pub fn tick_scan_limits(&self) -> TickScanLimits {
+        TickScanLimits {
+            page_limit: if self.tick_scan_page_limit == 0 {
+                DEFAULT_TICK_SCAN_PAGE_LIMIT
+            } else {
+                self.tick_scan_page_limit
+            },
+            max_pages: if self.tick_scan_max_pages == 0 {
+                DEFAULT_TICK_SCAN_MAX_PAGES
+            } else {
+                self.tick_scan_max_pages
+            },
+            time_budget: if self.tick_scan_time_budget.is_zero() {
+                DEFAULT_TICK_SCAN_TIME_BUDGET
+            } else {
+                self.tick_scan_time_budget
+            },
+            max_memory_bytes: if self.tick_scan_max_memory_bytes == 0 {
+                DEFAULT_TICK_SCAN_MAX_MEMORY_BYTES
+            } else {
+                self.tick_scan_max_memory_bytes
+            },
+        }
     }
 }
 
@@ -150,7 +187,16 @@ impl ProcessReport {
     fn apply_batch(&mut self, outcome: BatchOutcome, delta: BatchReportDelta) {
         self.submitted += delta.submitted;
         self.skipped += delta.skipped;
+        self.scanned += delta.scanned;
         self.conflicts += delta.conflicts;
+        if delta.scan_failed {
+            if let Some(error) = delta.last_error.clone() {
+                self.fail(ProcessStatus::ScanFailed, error);
+            } else {
+                self.fail(ProcessStatus::ScanFailed, "scan failed");
+            }
+            return;
+        }
         self.transactions.rejected += delta.rejected;
         self.transactions.policy_rejected += delta.policy_rejected;
         self.transactions.ambiguous += delta.ambiguous;
@@ -197,6 +243,11 @@ pub struct TickReport {
 
 pub trait Clock {
     fn sleep(&self, duration: Duration);
+
+    /// Monotonic time source for the scan budget on the Process worker thread.
+    fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+        Arc::new(Instant::now)
+    }
 }
 
 pub struct NopClock;
@@ -694,105 +745,11 @@ where
                 continue;
             }
 
-            let cursor = worker.with_state(|state| state.scan_cursor.clone());
-            let mut feed = match scan_intentions_for_process(
-                self.rpc.as_ref(),
-                &self.config.cid_code_hash,
-                self.config.hash_type,
-                &hash,
-                plan.order,
-                &cursor,
-                plan.max_intentions,
-            ) {
-                Ok(feed) => feed,
-                Err(RpcError::Unavailable(m)) => {
-                    tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %m);
-                    current.fail(ProcessStatus::ScanFailed, format!("scan unavailable: {m}"));
-                    report.scan_ok = false;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %e);
-                    current.fail(ProcessStatus::ScanFailed, format!("scan error: {e}"));
-                    report.scan_ok = false;
-                    break;
-                }
-            };
-
-            // Open choice #1: wrap to start when exhausted and this window was empty.
-            if feed.exhausted && feed.items.is_empty() && !cursor.is_empty() {
-                feed = match scan_intentions_for_process(
-                    self.rpc.as_ref(),
-                    &self.config.cid_code_hash,
-                    self.config.hash_type,
-                    &hash,
-                    plan.order,
-                    &[],
-                    plan.max_intentions,
-                ) {
-                    Ok(feed) => feed,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: LOG_TARGET,
-                            event = "scan.wrap_failed",
-                            error = %e,
-                        );
-                        current.fail(ProcessStatus::ScanFailed, format!("scan wrap: {e}"));
-                        report.scan_ok = false;
-                        continue;
-                    }
-                };
-            }
-
-            worker.with_state_mut(|state| {
-                state.scan_cursor = feed.next_cursor.clone();
-            });
-            // A successful empty scan is healthy. Preserve reconciliation failures.
+            // A dispatched round is healthy until the worker reports otherwise.
             if current.status == ProcessStatus::NotChecked {
                 current.status = ProcessStatus::Healthy;
             }
-            current.scanned += feed.items.len();
-
-            let mut items = feed.items;
-            items.retain(|item| {
-                if !item.has_supported_user_lock() {
-                    current.skipped += 1;
-                    return false;
-                }
-                match item.belongs_to_process(&cid.code_hash, &process.type_hash) {
-                    Ok(()) => true,
-                    Err(_) => {
-                        current.skipped += 1;
-                        false
-                    }
-                }
-            });
-            worker.with_state(|state| {
-                items.retain(|item| {
-                    !state
-                        .submit
-                        .in_flight
-                        .contains(&out_point_key(&item.out_point))
-                });
-            });
-
-            // Keep lock-identical Intentions with different OutPoints. Same lock
-            // may appear at most once as an input at settlement; discovery must
-            // not drop duplicates (orderbook grill 2026-12-17).
-
-            // Grill 8.8: nothing live to feed → end the round, no assemble.
-            // The cursor already advanced (8.11).
-            if items.is_empty() {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    event = "tick.skip",
-                    reason = "empty_window",
-                    process_type_hash = %hex_pref(&hash),
-                );
-                continue;
-            }
-            report.isolate_windows += 1;
-            self.dispatch_process_batch(hash, &process, items, plan, context, current);
+            self.dispatch_process_batch(hash, &process, plan, context, current);
         }
 
         self.wait_all_batches(report);
@@ -1121,6 +1078,12 @@ where
                     continue;
                 };
                 if let Some(polled) = worker.try_poll_batch() {
+                    if polled.delta.scan_failed {
+                        report.scan_ok = false;
+                    }
+                    if polled.delta.scanned > 0 {
+                        report.isolate_windows += 1;
+                    }
                     current.apply_batch(polled.outcome, polled.delta);
                     progressed = true;
                 }
@@ -1152,7 +1115,6 @@ where
         &self,
         hash: [u8; 32],
         process: &ResolvedProcess,
-        batch: Vec<ScannedIntention>,
         plan: BatchPlan,
         initial_context: Vec<u8>,
         current: &mut ProcessReport,
@@ -1171,13 +1133,16 @@ where
         };
         match worker.start_batch(
             process.clone(),
-            batch,
             self.batch_code_key(process),
             self.tick_cell_deps.clone(),
             self.tick_cid_locks.clone(),
             max_size,
             plan,
             initial_context,
+            self.config.cid_code_hash,
+            self.config.hash_type,
+            self.config.tick_scan_limits(),
+            self.clock.scan_clock(),
             self.worker_cmds.clone(),
         ) {
             Ok(()) => {}
@@ -1280,7 +1245,10 @@ mod worker_cmd_tests {
             _: &[u8],
             request: &cid_intention_filter::HandleRequest,
         ) -> Result<Vec<u8>, SsriError> {
-            Ok(request.context.clone())
+            crate::ssri::encode_handle_result(&crate::ssri::HandleResult {
+                context: request.context.clone(),
+                assemble: crate::ssri::HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
         fn assemble(
             &self,
@@ -1320,6 +1288,10 @@ mod worker_cmd_tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -1380,7 +1352,6 @@ mod worker_cmd_tests {
             digest.dispatch_process_batch(
                 hash,
                 &process,
-                vec![],
                 NopSsri.get_batch_plan(&[]).unwrap(),
                 vec![],
                 report,

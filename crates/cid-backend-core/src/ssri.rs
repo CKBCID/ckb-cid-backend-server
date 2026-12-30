@@ -1,11 +1,14 @@
 use crate::host_query::{seed_host_for_batch, HostQueryRpc, RpcHostQuery};
 use crate::process::ResolvedProcess;
 use crate::scan::ScannedIntention;
-use cid_intention_filter::{encode_intention_list, BatchPlan, HandleRequest, IntentionCell};
+use cid_intention_filter::{
+    encode_intention_list, encode_table, BatchPlan, HandleRequest, IntentionCell,
+};
 use cid_process_executor::{AssembledTx, DraftCell, ExecutorError, MockHost, ProcessExecutor};
 use ckb_types::core::DepType;
 use ckb_types::packed::{CellDep, Script};
 use ckb_types::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -24,6 +27,52 @@ pub const PROCESS_LOCK_ARGS_INVALID: i8 = 41;
 /// The pinned example Process rejected additional funding inputs.
 pub const UNSUPPORTED_FUNDING_LOCK: i8 = 38;
 
+/// `Process.handle` stdout: updated context plus an assemble flag.
+/// Encoded as a serde_molecule table (`is_struct = false`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HandleResult {
+    pub context: Vec<u8>,
+    /// `0` continue scanning, `1` stop and assemble. Any other value is invalid.
+    pub assemble: u8,
+}
+
+pub const HANDLE_ASSEMBLE_CONTINUE: u8 = 0;
+pub const HANDLE_ASSEMBLE_NOW: u8 = 1;
+
+pub fn encode_handle_result(result: &HandleResult) -> Result<Vec<u8>, SsriError> {
+    encode_table(result).map_err(|e| SsriError::Unusable(format!("encode HandleResult: {e}")))
+}
+
+pub fn decode_handle_result(bytes: &[u8]) -> Result<HandleResult, SsriError> {
+    let (context, assemble) = handle_result_fields(bytes)?;
+    Ok(HandleResult {
+        context: context.to_vec(),
+        assemble,
+    })
+}
+
+// serde_molecule accepts extra table fields. Require exactly two offsets,
+// a byte fixvec (u32 count followed by the context), and a single flag byte.
+fn handle_result_fields(bytes: &[u8]) -> Result<(&[u8], u8), SsriError> {
+    let malformed = || SsriError::InvalidHandleResult("invalid HandleResult layout".into());
+    let total = u32::try_from(bytes.len()).map_err(|_| malformed())?;
+    if total < 17
+        || bytes[..4] != total.to_le_bytes()
+        || bytes[4..8] != 12u32.to_le_bytes()
+        || bytes[8..12] != (total - 1).to_le_bytes()
+        || bytes[12..16] != (total - 17).to_le_bytes()
+    {
+        return Err(malformed());
+    }
+    let (&assemble, context) = bytes[16..].split_last().ok_or_else(malformed)?;
+    if !matches!(assemble, HANDLE_ASSEMBLE_CONTINUE | HANDLE_ASSEMBLE_NOW) {
+        return Err(SsriError::InvalidHandleResult(format!(
+            "invalid HandleResult.assemble={assemble}"
+        )));
+    }
+    Ok((context, assemble))
+}
+
 /// Practical decoded-byte budget for one `Process.handle` argv call
 /// (context + intention list). Not the old 64 KiB soft cap; sized for ckb-vm
 /// argv hex expansion (grill: limit = VM processing capability).
@@ -36,6 +85,7 @@ pub enum SsriError {
     MethodNotFound,
     Incompatible(i8),
     Unusable(String),
+    InvalidHandleResult(String),
     /// Context alone exceeds [`SSRI_HANDLE_ARGV_BUDGET`]; end round, no settle.
     ContextTooLarge,
 }
@@ -45,7 +95,9 @@ impl fmt::Display for SsriError {
         match self {
             SsriError::MethodNotFound => write!(f, "ssri method not found"),
             SsriError::Incompatible(c) => write!(f, "ssri incompatible exit {c}"),
-            SsriError::Unusable(m) => write!(f, "ssri unusable: {m}"),
+            SsriError::Unusable(m) | SsriError::InvalidHandleResult(m) => {
+                write!(f, "ssri unusable: {m}")
+            }
             SsriError::ContextTooLarge => write!(f, "ssri context exceeds argv budget"),
         }
     }
@@ -73,7 +125,7 @@ impl SsriFailures {
             SsriError::Incompatible(STATE_CAPACITY_INSUFFICIENT) => "exit_37",
             SsriError::Incompatible(PROCESS_LOCK_ARGS_INVALID) => "exit_41",
             SsriError::Incompatible(_) => "incompatible",
-            SsriError::Unusable(_) => "unusable",
+            SsriError::Unusable(_) | SsriError::InvalidHandleResult(_) => "unusable",
             SsriError::ContextTooLarge => "context_too_large",
         };
         self.increment(stage, reason);
@@ -186,9 +238,11 @@ impl SsriHost for EmbeddedSsri {
     }
 
     fn handle(&self, binary: &[u8], request: &HandleRequest) -> Result<Vec<u8>, SsriError> {
-        ProcessExecutor::new(binary.to_vec())
+        let raw = ProcessExecutor::new(binary.to_vec())
             .handle(request)
-            .map_err(map_executor_error)
+            .map_err(map_executor_error)?;
+        handle_result_fields(&raw)?;
+        Ok(raw)
     }
 
     fn handle_live<R>(
@@ -200,9 +254,11 @@ impl SsriHost for EmbeddedSsri {
     where
         R: HostQueryRpc + Send + Sync + 'static,
     {
-        ProcessExecutor::new(binary.to_vec())
+        let raw = ProcessExecutor::new(binary.to_vec())
             .handle_with_host(request, RpcHostQuery::new(rpc))
-            .map_err(map_executor_error)
+            .map_err(map_executor_error)?;
+        handle_result_fields(&raw)?;
+        Ok(raw)
     }
 
     fn assemble(
@@ -260,13 +316,17 @@ pub(crate) fn intention_wire_cell(intent: &ScannedIntention) -> IntentionCell {
 }
 
 /// Result of one round's `Process.handle` feed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct HandleFeed {
     /// Context for `Process.assemble`: the last successful handle result, or
     /// the untouched initial context when no call succeeded.
     pub context: Vec<u8>,
     /// True when at least one `Process.handle` call succeeded.
     pub any_handled: bool,
+    /// True when a successful handle returned `assemble = 1`.
+    pub assemble_now: bool,
+    /// Intentions successfully passed to a handle call that returned.
+    pub handled: Vec<ScannedIntention>,
     pub skipped: usize,
     pub last_error: Option<SsriError>,
 }
@@ -304,6 +364,8 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
     }
     let size = handle_size as usize;
     let mut any_handled = false;
+    let mut assemble_now = false;
+    let mut handled = Vec::new();
     let mut skipped = 0;
     let mut last_error = None;
     let mut i = 0;
@@ -322,11 +384,19 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
                 };
                 match ssri.handle_live(rpc.clone(), binary, &request) {
                     Ok(next) => {
-                        if next.len() > SSRI_HANDLE_ARGV_BUDGET {
+                        let result = decode_handle_result(&next).map_err(&mut record_error)?;
+                        if result.context.len() > SSRI_HANDLE_ARGV_BUDGET {
                             return Err(record_error(SsriError::ContextTooLarge));
                         }
-                        context = next;
+                        context = result.context;
                         any_handled = true;
+                        handled.extend(intentions[i..end].iter().cloned());
+                        if result.assemble == HANDLE_ASSEMBLE_NOW {
+                            assemble_now = true;
+                        }
+                    }
+                    Err(error @ SsriError::InvalidHandleResult(_)) => {
+                        return Err(record_error(error));
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -350,10 +420,15 @@ pub(crate) fn handle_intentions<R: HostQueryRpc + Send + Sync + 'static>(
             }
             end -= 1;
         }
+        if assemble_now {
+            break;
+        }
     }
     Ok(HandleFeed {
         context,
         any_handled,
+        assemble_now,
+        handled,
         skipped,
         last_error,
     })
@@ -405,9 +480,9 @@ pub fn draft_cell_deps_for_batch(
 }
 
 pub fn validate_batch_plan(plan: &BatchPlan) -> Result<(), SsriError> {
-    // handle_size is a per-call maximum, not a fixed count, and may exceed
-    // max_intentions (grill: e.g. max 5, handle_size 10).
-    if plan.max_intentions == 0 || plan.handle_size == 0 {
+    // handle_size is the per-call throughput of Process.handle. max_intentions
+    // is retained on the wire plan but no longer caps a digest tick.
+    if plan.handle_size == 0 {
         return Err(SsriError::Unusable(format!(
             "invalid batch plan max={} handle_size={}",
             plan.max_intentions, plan.handle_size
@@ -423,6 +498,11 @@ mod tests {
     use crate::host_query::no_rpc;
     use cid_intention_filter::{decode_table, encode_table, Order};
     use cid_process_executor::ExecutorError;
+
+    mod legacy_ssri {
+        use crate as cid_backend_core;
+        include!("../../../tests/fixtures/legacy_ssri.rs");
+    }
 
     #[test]
     fn failure_labels_are_bounded_and_merge_by_stage_and_reason() {
@@ -492,12 +572,50 @@ mod tests {
         let decoded: BatchPlan = decode_table(&bytes).unwrap();
         assert_eq!(decoded, plan);
         validate_batch_plan(&plan).unwrap();
-        assert!(validate_batch_plan(&BatchPlan {
+        validate_batch_plan(&BatchPlan {
             max_intentions: 0,
             order: Order::Asc,
             handle_size: 1,
         })
-        .is_err());
+        .expect("max_intentions no longer caps a tick");
+    }
+
+    #[test]
+    fn handle_result_requires_exact_table_layout() {
+        let result = HandleResult {
+            context: vec![0xAA, 0xBB],
+            assemble: HANDLE_ASSEMBLE_NOW,
+        };
+        let bytes = encode_handle_result(&result).unwrap();
+        assert_eq!(decode_handle_result(&bytes).unwrap(), result);
+        for index in [0, 4, 8, 12] {
+            let mut malformed = bytes.clone();
+            malformed[index] += 1;
+            assert!(decode_handle_result(&malformed).is_err());
+        }
+        for end in 0..bytes.len() {
+            assert!(decode_handle_result(&bytes[..end]).is_err());
+        }
+        let mut invalid_flag = bytes;
+        *invalid_flag.last_mut().unwrap() = 2;
+        assert!(decode_handle_result(&invalid_flag).is_err());
+    }
+
+    #[test]
+    fn opaque_three_field_context_is_not_a_handle_result() {
+        #[derive(Serialize)]
+        struct Opaque {
+            context: Vec<u8>,
+            flag: u8,
+            extra: u8,
+        }
+        let bytes = encode_table(&Opaque {
+            context: vec![42],
+            flag: 1,
+            extra: 0,
+        })
+        .unwrap();
+        assert!(decode_handle_result(&bytes).is_err());
     }
 
     /// Real RISC-V guest via ckb-vm. Ignored locally unless the pinned fixture is
@@ -605,10 +723,23 @@ mod tests {
             confirmation_block_number: 0,
         };
 
+        let request = HandleRequest {
+            context: context.clone(),
+            intentions: vec![intention_wire_cell(&intent)],
+        };
+        assert!(matches!(
+            EmbeddedSsri.handle(&bin, &request),
+            Err(SsriError::InvalidHandleResult(_))
+        ));
+        assert!(matches!(
+            EmbeddedSsri.handle_live(no_rpc(), &bin, &request),
+            Err(SsriError::InvalidHandleResult(_))
+        ));
+
         let mut below_minimum = intent.clone();
         below_minimum.capacity -= 1;
         let after_reject = handle_intentions(
-            &EmbeddedSsri,
+            &legacy_ssri::LegacySsri,
             no_rpc(),
             &bin,
             context.clone(),
@@ -620,7 +751,7 @@ mod tests {
         .context;
         // Accepted intention remains in context; below-minimum is dropped by guest.
         let after_ok = handle_intentions(
-            &EmbeddedSsri,
+            &legacy_ssri::LegacySsri,
             no_rpc(),
             &bin,
             context,
@@ -680,7 +811,7 @@ mod tests {
         .unwrap();
         process_beneficiary.lock_args = process_beneficiary.args.encode().unwrap();
         let bad_ctx = handle_intentions(
-            &EmbeddedSsri,
+            &legacy_ssri::LegacySsri,
             no_rpc(),
             &bin,
             EmbeddedSsri.new_context(&bin).unwrap(),
@@ -875,7 +1006,10 @@ mod tests {
             }
             fn handle(&self, _: &[u8], _: &HandleRequest) -> Result<Vec<u8>, SsriError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![0xAA; SSRI_HANDLE_ARGV_BUDGET + 1])
+                encode_handle_result(&HandleResult {
+                    context: vec![0xAA; SSRI_HANDLE_ARGV_BUDGET + 1],
+                    assemble: HANDLE_ASSEMBLE_CONTINUE,
+                })
             }
             fn assemble(
                 &self,

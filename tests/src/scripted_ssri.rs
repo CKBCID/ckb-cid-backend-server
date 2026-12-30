@@ -1,6 +1,6 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use cid_backend_core::ssri::{SsriError, SsriHost};
+use cid_backend_core::ssri::{encode_handle_result, SsriError, SsriHost, HANDLE_ASSEMBLE_CONTINUE};
 use cid_backend_core::type_id::TYPE_ID_CODE_HASH;
 use cid_intention_filter::{
     decode_table, encode_table, BatchPlan, HandleRequest, IntentionCell, Order,
@@ -32,6 +32,10 @@ pub struct ScriptedSsri {
     pub bounds: (u32, u32),
     pub mode: Mode,
     pub seen_binaries: Mutex<Vec<Vec<u8>>>,
+    assemble_on_handle: Option<usize>,
+    assemble_value: u8,
+    pub handle_calls: Arc<Mutex<usize>>,
+    pub assemble_calls: Mutex<usize>,
 }
 
 pub enum Mode {
@@ -55,7 +59,18 @@ impl ScriptedSsri {
             bounds,
             mode,
             seen_binaries: Mutex::new(Vec::new()),
+            assemble_on_handle: None,
+            assemble_value: HANDLE_ASSEMBLE_CONTINUE,
+            handle_calls: Arc::default(),
+            assemble_calls: Mutex::new(0),
         }
+    }
+
+    /// Return `assemble` on the Nth successful handle call (1-based).
+    pub fn with_assemble_on_handle(mut self, call: usize, assemble: u8) -> Self {
+        self.assemble_on_handle = Some(call);
+        self.assemble_value = assemble;
+        self
     }
 
     pub fn mimic(bounds: (u32, u32)) -> Self {
@@ -190,7 +205,15 @@ impl SsriHost for ScriptedSsri {
         };
         // Engine: Process picks — scripted host accepts all fed cells.
         ctx.intentions.extend(request.intentions.iter().cloned());
-        encode_table(&ctx).map_err(|e| SsriError::Unusable(format!("{e}")))
+        let context = encode_table(&ctx).map_err(|e| SsriError::Unusable(format!("{e}")))?;
+        let mut calls = self.handle_calls.lock().unwrap();
+        *calls += 1;
+        let assemble = if self.assemble_on_handle == Some(*calls) {
+            self.assemble_value
+        } else {
+            HANDLE_ASSEMBLE_CONTINUE
+        };
+        encode_handle_result(&cid_backend_core::HandleResult { context, assemble })
     }
 
     fn assemble(
@@ -200,6 +223,7 @@ impl SsriHost for ScriptedSsri {
         host: MockHost,
     ) -> Result<Option<AssembledTx>, SsriError> {
         self.note_binary(binary);
+        *self.assemble_calls.lock().unwrap() += 1;
         let ctx: ScriptContext = if context.is_empty() {
             ScriptContext::default()
         } else {
@@ -220,6 +244,9 @@ impl SsriHost for ScriptedSsri {
                 continue;
             }
             inputs.push(CellInput::new_builder().previous_output(op).build());
+        }
+        if inputs.is_empty() {
+            return Ok(None);
         }
         inputs.push(
             CellInput::new_builder()

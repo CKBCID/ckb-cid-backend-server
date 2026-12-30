@@ -159,6 +159,10 @@ impl DaemonConfig {
                 bounded_locks: self.bounded_refund_locks.clone(),
             },
             max_assembled_tx_bytes: DEFAULT_MAX_ASSEMBLED_TX_BYTES,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 }

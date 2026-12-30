@@ -6,12 +6,12 @@ use crate::process::ResolvedProcess;
 use crate::process::{ProcessEntry, ProcessResolver};
 use crate::process_batch::{run_process_batch, BatchOutcome, BatchReportDelta, ProcessBatchParams};
 use crate::rpc::{LiveCell, Rpc};
-use crate::scan::ScannedIntention;
+use crate::scan::TickScanLimits;
 use crate::ssri::SsriHost;
 use crate::submit::SubmitState;
 use crate::worker_commands::WorkerCommands;
 use cid_intention_filter::BatchPlan;
-use ckb_types::packed::{Byte32, CellDep, OutPoint};
+use ckb_types::packed::{CellDep, OutPoint};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -113,13 +113,16 @@ enum ProcessWorkerJob {
         /// Epoch when the job was enqueued; worker ignores late replies after cancel.
         job_epoch: u64,
         process: ResolvedProcess,
-        batch: Vec<ScannedIntention>,
         execution_code_key: Vec<u8>,
         tick_cell_deps: Vec<CellDep>,
         cid_locks: Arc<[CidLockIdentity]>,
         max_assembled_tx_bytes: usize,
         plan: BatchPlan,
         initial_context: Vec<u8>,
+        cid_code_hash: [u8; 32],
+        hash_type: ckb_types::core::ScriptHashType,
+        scan_limits: TickScanLimits,
+        scan_clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
         commands: Option<Arc<WorkerCommands>>,
         reply: SyncSender<(BatchOutcome, BatchReportDelta)>,
     },
@@ -224,13 +227,16 @@ impl ProcessWorker {
     pub(crate) fn start_batch(
         &self,
         process: ResolvedProcess,
-        batch: Vec<ScannedIntention>,
         execution_code_key: Vec<u8>,
         tick_cell_deps: Vec<CellDep>,
         cid_locks: Arc<[CidLockIdentity]>,
         max_assembled_tx_bytes: usize,
         plan: BatchPlan,
         initial_context: Vec<u8>,
+        cid_code_hash: [u8; 32],
+        hash_type: ckb_types::core::ScriptHashType,
+        scan_limits: TickScanLimits,
+        scan_clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
         commands: Option<Arc<WorkerCommands>>,
     ) -> Result<(), StartBatchError> {
         if self
@@ -247,13 +253,16 @@ impl ProcessWorker {
             .send(ProcessWorkerJob::RunBatch {
                 job_epoch,
                 process,
-                batch,
                 execution_code_key,
                 tick_cell_deps,
                 cid_locks,
                 max_assembled_tx_bytes,
                 plan,
                 initial_context,
+                cid_code_hash,
+                hash_type,
+                scan_limits,
+                scan_clock,
                 commands,
                 reply: reply_tx,
             })
@@ -314,23 +323,24 @@ fn worker_thread_main<R, S>(
             ProcessWorkerJob::RunBatch {
                 job_epoch,
                 process,
-                batch,
                 execution_code_key,
                 tick_cell_deps,
                 cid_locks,
                 max_assembled_tx_bytes,
                 plan,
                 initial_context,
+                cid_code_hash,
+                hash_type,
+                scan_limits,
+                scan_clock,
                 commands,
                 reply,
             } => {
                 if epoch.load(Ordering::SeqCst) != job_epoch {
                     // Cancelled before start — fail closed; do not synthesize success.
-                    let skipped = batch.len();
                     let _ = reply.send((
                         BatchOutcome::Continue,
                         BatchReportDelta {
-                            skipped,
                             last_error: Some("worker: RunBatch cancelled (stale epoch)".into()),
                             ..BatchReportDelta::default()
                         },
@@ -348,7 +358,6 @@ fn worker_thread_main<R, S>(
                         hash,
                         state: state.clone(),
                         process: &process,
-                        batch,
                         execution_code_key: &execution_code_key,
                         tick_cell_deps: &tick_cell_deps,
                         cid_locks: &cid_locks,
@@ -357,6 +366,10 @@ fn worker_thread_main<R, S>(
                         epoch: epoch.clone(),
                         plan,
                         initial_context,
+                        cid_code_hash,
+                        hash_type,
+                        scan_limits,
+                        scan_clock,
                         commands,
                     },
                 );
@@ -632,7 +645,10 @@ mod tests {
             _: &[u8],
             _: &cid_intention_filter::HandleRequest,
         ) -> Result<Vec<u8>, SsriError> {
-            Ok(vec![])
+            crate::ssri::encode_handle_result(&crate::ssri::HandleResult {
+                context: vec![],
+                assemble: crate::ssri::HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
         fn assemble(
             &self,

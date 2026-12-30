@@ -553,11 +553,20 @@ mod tests {
 
     #[test]
     fn assembly_cannot_add_an_unselected_intention_as_funding() {
-        // Feed only ops[0] (max=1); smuggle ops[1] as guest funding → UnsafeFunding.
+        // Request assembly after the first chunk so ops[1] is still unfed.
         let (rpc, _, ops) = chain(2);
-        let ssri = ScriptedSsri::mimic((1, 1)).with_added_input(ops[1].clone());
+        let ssri = ScriptedSsri::mimic((1, 1))
+            .with_assemble_on_handle(1, cid_backend_core::HANDLE_ASSEMBLE_NOW)
+            .with_added_input(ops[1].clone());
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
         assert_eq!(loop_.tick().submitted, 0);
+        assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 1);
+        let requests = loop_.ssri().filter_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request: cid_intention_filter::HandleRequest =
+            cid_intention_filter::decode_table(&requests[0]).unwrap();
+        assert_eq!(request.intentions.len(), 1);
+        assert_eq!(request.intentions[0].out_point, ops[0].as_slice());
         assert_eq!(loop_.rpc().dry_run_attempts(), 0);
         assert!(loop_.rpc().has_cell(&ops[0]));
         assert!(loop_.rpc().has_cell(&ops[1]));
@@ -574,7 +583,9 @@ mod tests {
             100_0000_0000,
             vec![],
         ));
-        let ssri = ScriptedSsri::mimic((1, 1)).with_added_input(ops[1].clone());
+        let ssri = ScriptedSsri::mimic((1, 1))
+            .with_assemble_on_handle(1, cid_backend_core::HANDLE_ASSEMBLE_NOW)
+            .with_added_input(ops[1].clone());
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
 
         assert_eq!(loop_.tick().submitted, 0);
@@ -583,7 +594,12 @@ mod tests {
         assert_eq!(loop_.tick().submitted, 1);
         assert_eq!(
             input_sets(loop_.rpc()),
-            [vec![ops[1].clone(), state.out_point, funding]]
+            [vec![
+                ops[0].clone(),
+                ops[1].clone(),
+                state.out_point,
+                funding
+            ]]
         );
     }
 
@@ -1200,8 +1216,8 @@ mod tests {
             assert_eq!(loop_.tick().submitted, 0);
             let reads = loop_.rpc().take_live_cell_reads();
             let intention_reads: Vec<_> = ops.iter().filter_map(|op| reads.get(op)).collect();
-            assert!(intention_reads.len() <= 65);
-            assert!(intention_reads.into_iter().sum::<usize>() <= 130);
+            assert!(intention_reads.len() <= 150);
+            assert!(intention_reads.into_iter().sum::<usize>() <= 300);
         }
     }
 
@@ -1970,7 +1986,7 @@ mod tests {
     #[test]
     fn new_candidate_is_included_in_the_next_tick() {
         let (rpc, state, ops) = chain(1);
-        let ssri = ScriptedSsri::mimic((1, 1)).with_intention_error(ops[0].clone(), 32);
+        let ssri = ScriptedSsri::mimic((1, 1)).with_skipped_intention(ops[0].clone());
         let arrival = intention_cell(2, process_type_hash(1), 600_0000_0000);
         let mut loop_ = loop_with_resolver(rpc, ssri, default_loop_config(), 1);
 

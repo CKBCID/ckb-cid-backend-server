@@ -1493,7 +1493,11 @@ mod tests {
                 decode_table(&request.context).map_err(|e| SsriError::Unusable(format!("{e}")))?
             };
             ctx.intentions.extend(request.intentions.iter().cloned());
-            encode_table(&ctx).map_err(|e| SsriError::Unusable(format!("{e}")))
+            let context = encode_table(&ctx).map_err(|e| SsriError::Unusable(format!("{e}")))?;
+            cid_backend_core::encode_handle_result(&cid_backend_core::HandleResult {
+                context,
+                assemble: cid_backend_core::HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
         fn assemble(
             &self,
@@ -2393,6 +2397,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -2854,6 +2862,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         };
         let mut first = DigestLoop::new(
             CkbRpc::with_process_code_hashes(&url, &url, vec![PROC_CODE]),
@@ -2882,6 +2894,10 @@ mod tests {
                 extra_scan_locks: vec![],
                 refund_policy: Default::default(),
                 max_assembled_tx_bytes: 512 * 1024,
+                tick_scan_page_limit: 50,
+                tick_scan_max_pages: 2_000,
+                tick_scan_time_budget: Duration::from_secs(60),
+                tick_scan_max_memory_bytes: 64 * 1024 * 1024,
             },
         );
         register_fixture_process(&mut second, 1);
@@ -3101,6 +3117,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         };
         let mut loop_ = DigestLoop::new(
             CkbRpc::with_process_code_hashes(&url, &url, vec![PROC_CODE]),
