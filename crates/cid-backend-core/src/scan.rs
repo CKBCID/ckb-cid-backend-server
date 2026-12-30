@@ -12,6 +12,27 @@ use ckb_types::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+/// Safety caps for one Process tick scan. Hitting a cap with `assemble = 0`
+/// leaves the cursor in place and skips assemble.
+#[derive(Clone, Copy, Debug)]
+pub struct TickScanLimits {
+    pub page_limit: u32,
+    pub max_pages: usize,
+    pub time_budget: Duration,
+    pub max_memory_bytes: usize,
+}
+
+impl Default for TickScanLimits {
+    fn default() -> Self {
+        Self {
+            page_limit: 50,
+            max_pages: 2_000,
+            time_budget: Duration::from_secs(60),
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScannedIntention {
     pub out_point: OutPoint,
@@ -246,6 +267,79 @@ pub struct IntentionFeed {
     pub next_cursor: Vec<u8>,
     /// True when the indexer reported no further pages (before wrap).
     pub exhausted: bool,
+}
+
+/// One indexer page of Intentions matching `process_type_hash`.
+#[derive(Clone, Debug, Default)]
+pub struct IntentionPage {
+    pub items: Vec<ScannedIntention>,
+    /// Cursor at the start of this page (for partial-page continuation).
+    pub page_cursor: Vec<u8>,
+    /// Next indexer cursor. Empty means exhausted.
+    pub next_cursor: Vec<u8>,
+    pub exhausted: bool,
+    /// Raw cells returned on this page, including non-matching locks.
+    pub raw_len: usize,
+}
+
+/// Fetch one indexer page and keep Intentions for `process_type_hash`.
+pub fn scan_intention_page<R: HostQueryRpc>(
+    rpc: &R,
+    cid_code_hash: &[u8; 32],
+    hash_type: ScriptHashType,
+    process_type_hash: &[u8; 32],
+    order: Order,
+    after: &[u8],
+    page_limit: u32,
+) -> Result<IntentionPage, RpcError> {
+    let limit = if page_limit == 0 { 50 } else { page_limit };
+    let key_bytes = cid_search_key(cid_code_hash, hash_type, true)?;
+    let (page, next) = rpc.get_cells_page(&key_bytes, order.as_u64(), limit, after)?;
+    if page.len() > limit as usize {
+        return Err(RpcError::Unavailable(
+            "indexer exceeded requested page limit".into(),
+        ));
+    }
+    if page.is_empty() {
+        return Ok(IntentionPage {
+            page_cursor: after.to_vec(),
+            exhausted: true,
+            ..IntentionPage::default()
+        });
+    }
+    if !next.is_empty() && next == after {
+        return Err(RpcError::Unavailable(
+            "indexer cursor did not advance after a non-empty page".into(),
+        ));
+    }
+    let mut items = Vec::new();
+    for indexed in &page {
+        if let Some(item) = decode_one_with_height(&indexed.cell, indexed.block_number) {
+            if intention_process_type_id(&item.protocol_lock(), cid_code_hash)
+                .ok()
+                .as_ref()
+                == Some(process_type_hash)
+            {
+                items.push(item);
+            }
+        }
+    }
+    let exhausted = next.is_empty();
+    Ok(IntentionPage {
+        items,
+        page_cursor: after.to_vec(),
+        next_cursor: next,
+        exhausted,
+        raw_len: page.len(),
+    })
+}
+
+pub fn intention_scan_bytes(item: &ScannedIntention) -> usize {
+    item.data
+        .len()
+        .saturating_add(item.lock_args.len())
+        .saturating_add(item.out_point.as_slice().len())
+        .saturating_add(128)
 }
 
 /// Scan up to `max` Intentions for `process_type_hash` via indexer pages.

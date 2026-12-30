@@ -1400,7 +1400,10 @@ mod tests {
             _: &[u8],
             request: &cid_intention_filter::HandleRequest,
         ) -> Result<Vec<u8>, SsriError> {
-            Ok(request.context.clone())
+            cid_backend_core::encode_handle_result(&cid_backend_core::HandleResult {
+                context: request.context.clone(),
+                assemble: cid_backend_core::HANDLE_ASSEMBLE_CONTINUE,
+            })
         }
         fn assemble(
             &self,
@@ -1434,6 +1437,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 

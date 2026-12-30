@@ -24,6 +24,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -141,6 +145,9 @@ mod tests {
         let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((2, 2)), cfg(4), 24);
 
         assert_eq!(loop_.tick().submitted, 1);
+        loop_
+            .rpc()
+            .insert_cell(distinct_intention_cell(5, hash, 100_0000_0000));
         let tx_hash = loop_.rpc().submitted()[0].hash();
         loop_.rpc().commit_pending(&tx_hash);
         loop_.rpc().advance_tip(2);

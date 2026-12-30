@@ -67,16 +67,24 @@ The middle lane calls the Process on the left and CKB services on the right.
    Its lock must reference the registered code and bind the configured CID
    identity. `Process.new_context` starts fresh each round. `Process.batch`
    returns `max_intentions`, `order` and `handle_size` before scanning starts.
+   `handle_size` is the throughput of one `Process.handle` call. `max_intentions`
+   stays on the plan wire and does not cap the tick.
 2. **Scan and route.** The [scanner](crates/cid-backend-core/src/scan.rs)
    follows the Process’s cursor in ascending or descending order. It matches
    the CID lock and `process_type_hash` and records each cell’s confirmation
-   height. The cursor advances even if nothing is spent. An empty feed or
-   an occupied state ends the round.
+   height. A tick keeps paging that Process’s live Intents until the indexer
+   is exhausted, `Process.handle` returns `assemble = 1`, or a safety cap
+   (pages, time, memory) stops the scan. A safety stop with `assemble = 0`
+   leaves the cursor in place and does not assemble a partial scan. An empty
+   feed or an occupied state ends the round.
 3. **Handle and assemble.** The [worker](crates/cid-backend-core/src/process_batch.rs)
    passes each chunk and the last successful context to `Process.handle`.
-   Failed chunks leave that context unchanged. If a returned context exceeds
-   the argument size limit, the worker stops the batch. After at least one
-   successful call, `Process.assemble` can query live cells through
+   Handle stdout is a molecule table `HandleResult { context, assemble }`.
+   `assemble = 0` continues scanning; `assemble = 1` stops and assembles with
+   that context. Failed chunks leave that context unchanged. If a returned
+   context exceeds the argument size limit, the worker stops the batch. After
+   a full scan, or after an early assemble flag, `Process.assemble` can query
+   live cells through
    [RpcHostQuery](crates/cid-backend-core/src/host_query.rs). It returns a
    transaction or `None`. The daemon leaves skipped cells live without
    issuing automatic refunds.

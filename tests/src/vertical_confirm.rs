@@ -26,6 +26,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -44,6 +48,9 @@ mod tests {
 
         let first = loop_.tick();
         assert_eq!(first.submitted, 1);
+        loop_
+            .rpc()
+            .insert_cell(distinct_intention_cell(5, hash, 100_0000_0000));
         let tx_hash = loop_.rpc().submitted()[0].hash();
         loop_.rpc().commit_pending(&tx_hash);
         assert!(matches!(
@@ -170,6 +177,9 @@ mod tests {
 
         let first = loop_.tick();
         assert_eq!(first.submitted, 1);
+        loop_
+            .rpc()
+            .insert_cell(distinct_intention_cell(5, hash, 100_0000_0000));
         let tx_hash = loop_.rpc().submitted()[0].hash();
         loop_.rpc().set_tip(89);
         loop_.rpc().commit_pending(&tx_hash);
@@ -303,8 +313,16 @@ mod tests {
         let ssri = Arc::new(ssri);
         let workers = WorkerPool::new(rpc.clone(), ssri.clone());
         rpc.insert_cell(process_cell(21, 400_0000_0000, vec![]));
-        rpc.insert_cell(intention_cell(1, hash, 100_0000_0000));
-        rpc.insert_cell(intention_cell(2, hash, 100_0000_0000));
+        rpc.insert_cell(crate::helpers::distinct_intention_cell(
+            1,
+            hash,
+            100_0000_0000,
+        ));
+        rpc.insert_cell(crate::helpers::distinct_intention_cell(
+            2,
+            hash,
+            100_0000_0000,
+        ));
         let mut loop_ = DigestLoop::with_workers(rpc, NopClock, ssri, cfg(1), workers, Some(cmds));
         register_fixture(&mut loop_, 21);
         (loop_, hash)
@@ -327,7 +345,7 @@ mod tests {
         let process = &tick.processes[&hash];
         assert_eq!(digest.rpc().dry_run_attempts(), 1);
         assert_eq!(digest.rpc().submit_attempts(), 0);
-        assert_eq!(process.skipped, 1);
+        assert_eq!(process.skipped, 2);
         assert_eq!(process.status, ProcessStatus::Updating);
         assert!(process.last_error.is_none());
         assert!(tick.last_error.is_none());
@@ -336,8 +354,15 @@ mod tests {
 
     #[test]
     fn delete_during_assembly_preserves_an_earlier_pending_failure() {
-        let (mut digest, hash) = process_for_delete(Some(2));
+        let (mut digest, hash) = process_for_delete(Some(3));
         assert_eq!(digest.tick().submitted, 1);
+        digest
+            .rpc()
+            .insert_cell(crate::helpers::distinct_intention_cell(
+                3,
+                hash,
+                100_0000_0000,
+            ));
         // The state has advanced again, so the first transaction no longer occupies it.
         let rpc = digest.rpc();
         let mut state = rpc.get_live_process_by_type_hash(&hash).unwrap().unwrap();

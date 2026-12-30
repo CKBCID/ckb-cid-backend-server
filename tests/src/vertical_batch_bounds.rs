@@ -38,6 +38,10 @@ mod tests {
             extra_scan_locks: vec![],
             refund_policy: Default::default(),
             max_assembled_tx_bytes: 512 * 1024,
+            tick_scan_page_limit: 50,
+            tick_scan_max_pages: 2_000,
+            tick_scan_time_budget: Duration::from_secs(60),
+            tick_scan_max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -47,12 +51,10 @@ mod tests {
         let mut ssri = ScriptedSsri::mimic((1, 2));
         ssri.mode = crate::scripted_ssri::Mode::AssembleNone;
         let mut loop_ = loop_with_resolver(rpc, ssri, cfg(), 2);
-        for expected in [2, 2, 1] {
-            let report = loop_.tick();
-            assert_eq!(report.scanned, expected);
-            assert_eq!(report.submitted, 0);
-            assert_eq!(report.last_error, None);
-        }
+        let report = loop_.tick();
+        assert_eq!(report.scanned, 5);
+        assert_eq!(report.submitted, 0);
+        assert_eq!(report.last_error, None);
         let requests = loop_.ssri().filter_requests.lock().unwrap();
         let mut fed = Vec::new();
         for bytes in requests.iter() {
@@ -88,20 +90,20 @@ mod tests {
     }
 
     #[test]
-    fn above_max_takes_first_max_asc_leaves_remainder_below_min() {
+    fn above_legacy_max_feeds_every_live_intention_in_one_tick() {
         let (rpc, _) = setup(3);
         let mut loop_ = loop_with_resolver(rpc, ScriptedSsri::mimic((2, 2)), cfg(), 2);
         let report = loop_.tick();
         assert_eq!(report.submitted, 1);
         let tx = &loop_.rpc().submitted()[0];
-        assert_eq!(tx.inputs().len(), 3, "first max=2 intentions + process");
+        assert_eq!(tx.inputs().len(), 4, "all 3 intentions + process");
         let remaining_intentions = loop_
             .rpc()
             .live_cells()
             .iter()
             .filter(|c| c.lock().code_hash().as_slice() == CID_CODE)
             .count();
-        assert_eq!(remaining_intentions, 1);
+        assert_eq!(remaining_intentions, 0);
         let first_intent_fill = tx.inputs().get(0).unwrap().previous_output();
         assert_eq!(
             first_intent_fill.tx_hash().as_slice(),
@@ -132,35 +134,13 @@ mod tests {
             .unwrap()
             .previous_output();
         assert_eq!(process_in, proc.out_point);
+        assert_eq!(tx1.inputs().len(), 5, "full scan feeds all 4 intentions");
         let remaining_intentions = loop_
             .rpc()
             .live_cells()
             .iter()
             .filter(|c| c.lock().code_hash().as_slice() == CID_CODE)
             .count();
-        assert_eq!(remaining_intentions, 2);
-
-        let second = loop_.tick();
-        assert_eq!(second.submitted, 1);
-        assert_eq!(second.conflicts, 0);
-        let txs = loop_.rpc().submitted();
-        assert_eq!(txs.len(), 2);
-        let tx2_process = txs[1]
-            .inputs()
-            .get(txs[1].inputs().len() - 1)
-            .unwrap()
-            .previous_output();
-        assert_eq!(
-            tx2_process.tx_hash(),
-            txs[0].hash(),
-            "next tick spends Process recreate from prior digest_ok"
-        );
-        let leftover = loop_
-            .rpc()
-            .live_cells()
-            .iter()
-            .filter(|c| c.lock().code_hash().as_slice() == CID_CODE)
-            .count();
-        assert_eq!(leftover, 0);
+        assert_eq!(remaining_intentions, 0);
     }
 }

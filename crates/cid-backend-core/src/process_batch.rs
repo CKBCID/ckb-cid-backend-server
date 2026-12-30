@@ -7,8 +7,9 @@ use crate::assemble::{
 use crate::fee::CidLockIdentity;
 use crate::host_query::HostQueryRpc;
 use crate::process::{validate_state_cid_binding, ResolvedProcess};
-use crate::rpc::{LiveCell, Rpc, RpcError};
-use crate::scan::ScannedIntention;
+use crate::rpc::{out_point_key, LiveCell, Rpc, RpcError};
+use crate::scan::TickScanLimits;
+use crate::scan::{intention_scan_bytes, scan_intention_page, ScannedIntention};
 use crate::ssri::{
     draft_cell_deps_for_batch, draft_cells_for_feed, handle_intentions, intention_draft_cell,
     SsriError, SsriFailures, SsriHost, SsriStage, PROCESS_LOCK_ARGS_INVALID,
@@ -27,6 +28,7 @@ use ckb_types::prelude::{Entity, Unpack};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const LOG_TARGET: &str = "cid_backend";
 const DEFAULT_MAX_ASSEMBLED_TX_BYTES: usize = 512 * 1024;
@@ -66,6 +68,8 @@ pub enum BatchOutcome {
 pub struct BatchReportDelta {
     pub submitted: usize,
     pub skipped: usize,
+    pub scanned: usize,
+    pub scan_failed: bool,
     pub conflicts: usize,
     /// Newly observed permanent dry-run and submission rejections.
     pub rejected: usize,
@@ -81,7 +85,6 @@ pub(crate) struct ProcessBatchParams<'a> {
     pub hash: [u8; 32],
     pub state: Arc<Mutex<ProcessWorkerState>>,
     pub process: &'a ResolvedProcess,
-    pub batch: Vec<ScannedIntention>,
     pub execution_code_key: &'a [u8],
     pub tick_cell_deps: &'a [CellDep],
     pub cid_locks: &'a [CidLockIdentity],
@@ -90,6 +93,9 @@ pub(crate) struct ProcessBatchParams<'a> {
     pub epoch: Arc<AtomicU64>,
     pub plan: BatchPlan,
     pub initial_context: Vec<u8>,
+    pub cid_code_hash: [u8; 32],
+    pub hash_type: ScriptHashType,
+    pub scan_limits: TickScanLimits,
     pub commands: Option<Arc<WorkerCommands>>,
 }
 
@@ -154,7 +160,6 @@ where
         hash,
         ref state,
         process,
-        ref batch,
         ..
     } = params;
     let lease = BatchLease {
@@ -169,7 +174,6 @@ where
         let worker = state.lock().expect("process worker state");
         if worker.is_process_quarantined(process) {
             report.last_error = Some("Process quarantined (exit 41)".into());
-            report.skipped += batch.len();
             return (BatchOutcome::Quarantined, report);
         }
         if worker.submit.pending_occupies(&process.live_cell.out_point) {
@@ -178,13 +182,12 @@ where
                 event = "tick.skip",
                 reason = "process_occupied",
             );
-            report.skipped += batch.len();
             return (BatchOutcome::ProcessOccupied, report);
         }
     }
 
     if let Err(reason) = lease.ensure_current() {
-        return (mark_cancelled(&mut report, batch.len(), reason), report);
+        return (mark_cancelled(&mut report, 0, reason), report);
     }
 
     let cell_deps = draft_cell_deps_for_batch(process, params.tick_cell_deps);
@@ -197,7 +200,6 @@ where
         report.last_error = Some(
             "cell_deps required for submit: resolve CID/Process code deps into the draft".into(),
         );
-        report.skipped += batch.len();
         return (BatchOutcome::Continue, report);
     }
 
@@ -205,47 +207,56 @@ where
         Ok(t) => t,
         Err(e) => {
             report.last_error = Some(format!("tip block: {e}"));
-            report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
     };
 
-    let feed = match handle_intentions(
-        ssri,
-        rpc.clone(),
-        &process.binary,
-        params.initial_context.clone(),
-        batch,
-        params.plan.handle_size,
-        &mut report.ssri_failures,
-    ) {
-        Ok(feed) => feed,
-        Err(SsriError::ContextTooLarge) => {
-            // Grill 9.26: context alone over limit → end round, no settle;
-            // cursor already advanced by the digest loop.
+    let scan = match scan_and_handle_tick(rpc.clone(), ssri, &params, &mut report) {
+        Ok(scan) => scan,
+        Err(TickScanError::Scan(error)) => {
+            tracing::warn!(target: LOG_TARGET, event = "scan.unavailable", error = %error);
+            report.scan_failed = true;
+            report.last_error = Some(format!("scan error: {error}"));
+            return (BatchOutcome::Continue, report);
+        }
+        Err(TickScanError::Handle(SsriError::ContextTooLarge)) => {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = "ssri.context_too_large",
                 process_type_hash = %hex_pref(&hash),
             );
             report.last_error = Some("Process context exceeds argv budget".into());
-            report.skipped += batch.len();
             return (BatchOutcome::SsriFailed, report);
         }
-        Err(error) => {
-            // Only preflight failures reach here; a failed handle call is
-            // skipped per chunk inside handle_intentions (grill 9.7 / 9.8).
+        Err(TickScanError::Handle(error)) => {
             tracing::warn!(target: LOG_TARGET, event = "ssri.handle_failed",
                 process_type_hash = %hex_pref(&hash), %error);
             report.last_error = Some(format!("Process.handle: {error}"));
-            report.skipped += batch.len();
             return (BatchOutcome::SsriFailed, report);
         }
     };
 
-    report.last_error = feed.last_error.map(|e| format!("Process.handle: {e}"));
+    {
+        let mut worker = state.lock().expect("process worker state");
+        worker.scan_cursor = scan.next_cursor.clone();
+    }
+    report.scanned = scan.scanned;
+    report.skipped += scan.skipped;
+
+    if scan.incomplete && !scan.assemble_now {
+        tracing::info!(
+            target: LOG_TARGET,
+            event = "tick.scan_capped",
+            process_type_hash = %hex_pref(&hash),
+            scanned = scan.scanned,
+        );
+        return (BatchOutcome::Continue, report);
+    }
+
+    let batch = scan.fed;
+    report.last_error = scan.last_error.map(|e| format!("Process.handle: {e}"));
     // Grill 8.10: every handle call was skipped → end the round, no assemble.
-    if !feed.any_handled {
+    if !scan.any_handled {
         tracing::info!(target: LOG_TARGET, event = "ssri.handle_all_skipped",
             process_type_hash = %hex_pref(&hash), fed = batch.len());
         report.skipped += batch.len();
@@ -256,13 +267,13 @@ where
         };
         return (outcome, report);
     }
-    let context = feed.context;
+    let context = scan.context;
 
     if let Err(reason) = lease.ensure_current() {
         return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
-    let cells = draft_cells_for_feed(batch, process);
+    let cells = draft_cells_for_feed(&batch, process);
     let assembled = match ssri
         .assemble_live(rpc.clone(), &process.binary, &context, &cells, tip)
         .inspect_err(|error| report.ssri_failures.record(SsriStage::Assemble, error))
@@ -311,7 +322,7 @@ where
     let skeleton = match prepare_execution(
         rpc.as_ref(),
         &assembled,
-        batch,
+        &batch,
         process,
         max_tx_bytes,
         params.cid_locks,
@@ -347,17 +358,238 @@ where
         }
     };
 
-    if let Some(outcome) =
-        submit_digest(rpc.as_ref(), &params, &lease, batch, &skeleton, &mut report)
-    {
-        // Unsuccessful rounds already count the entire batch.
-        if report.submitted > 0 {
-            report.skipped += feed.skipped;
-        }
+    if let Some(outcome) = submit_digest(
+        rpc.as_ref(),
+        &params,
+        &lease,
+        &batch,
+        &skeleton,
+        &mut report,
+    ) {
+        // Handle-chunk skips are already included in scan.skipped.
         return (outcome, report);
     }
     report.skipped += batch.len();
     (BatchOutcome::RetryLater, report)
+}
+
+struct TickScanHandle {
+    fed: Vec<ScannedIntention>,
+    context: Vec<u8>,
+    any_handled: bool,
+    assemble_now: bool,
+    incomplete: bool,
+    scanned: usize,
+    skipped: usize,
+    handle_skipped: usize,
+    last_error: Option<SsriError>,
+    next_cursor: Vec<u8>,
+    exhausted: bool,
+}
+
+enum TickScanError {
+    Scan(RpcError),
+    Handle(SsriError),
+}
+
+fn scan_and_handle_tick<R, S>(
+    rpc: Arc<R>,
+    ssri: &S,
+    params: &ProcessBatchParams<'_>,
+    report: &mut BatchReportDelta,
+) -> Result<TickScanHandle, TickScanError>
+where
+    R: Rpc + HostQueryRpc + Send + Sync + 'static,
+    S: SsriHost,
+{
+    let started = Instant::now();
+    let limits = params.scan_limits;
+    let start_cursor = {
+        let worker = params.state.lock().expect("process worker state");
+        worker.scan_cursor.clone()
+    };
+    let mut pass = scan_handle_pass(
+        rpc.clone(),
+        ssri,
+        params,
+        report,
+        &start_cursor,
+        started,
+        limits,
+    )?;
+    // Wrap to the start when this pass exhausted with no matching Intentions.
+    if pass.exhausted && pass.scanned == 0 && !start_cursor.is_empty() && !pass.incomplete {
+        pass =
+            scan_handle_pass(rpc, ssri, params, report, &[], started, limits).map_err(|error| {
+                if let TickScanError::Scan(ref e) = error {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event = "scan.wrap_failed",
+                        error = %e,
+                    );
+                }
+                error
+            })?;
+    }
+    if pass.exhausted && !pass.incomplete && !pass.assemble_now {
+        pass.next_cursor.clear();
+    }
+    Ok(pass)
+}
+
+fn scan_handle_pass<R, S>(
+    rpc: Arc<R>,
+    ssri: &S,
+    params: &ProcessBatchParams<'_>,
+    report: &mut BatchReportDelta,
+    start_cursor: &[u8],
+    started: Instant,
+    limits: TickScanLimits,
+) -> Result<TickScanHandle, TickScanError>
+where
+    R: Rpc + HostQueryRpc + Send + Sync + 'static,
+    S: SsriHost,
+{
+    let mut cursor = start_cursor.to_vec();
+    let mut context = params.initial_context.clone();
+    let mut fed = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    let mut handle_skipped = 0usize;
+    let mut memory = 0usize;
+    let mut pages = 0usize;
+    let mut any_handled = false;
+    let mut assemble_now = false;
+    let mut incomplete = false;
+    let mut exhausted = false;
+    let mut last_error = None;
+
+    loop {
+        if pages >= limits.max_pages
+            || started.elapsed() >= limits.time_budget
+            || memory >= limits.max_memory_bytes
+        {
+            incomplete = true;
+            break;
+        }
+        let page = scan_intention_page(
+            rpc.as_ref(),
+            &params.cid_code_hash,
+            params.hash_type,
+            &params.hash,
+            params.plan.order,
+            &cursor,
+            limits.page_limit,
+        )
+        .map_err(TickScanError::Scan)?;
+        pages += 1;
+        if page.raw_len == 0 {
+            exhausted = true;
+            cursor.clear();
+            break;
+        }
+
+        let mut page_items = Vec::new();
+        for item in page.items {
+            scanned += 1;
+            if !item.has_supported_user_lock() {
+                skipped += 1;
+                continue;
+            }
+            match item.belongs_to_process(&params.cid_code_hash, &params.process.type_hash) {
+                Ok(()) => {}
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            let in_flight = {
+                let worker = params.state.lock().expect("process worker state");
+                worker
+                    .submit
+                    .in_flight
+                    .contains(&out_point_key(&item.out_point))
+            };
+            if in_flight {
+                skipped += 1;
+                continue;
+            }
+            memory = memory.saturating_add(intention_scan_bytes(&item));
+            page_items.push(item);
+        }
+
+        if memory > limits.max_memory_bytes {
+            incomplete = true;
+            cursor = page.page_cursor;
+            break;
+        }
+
+        if !page_items.is_empty() {
+            let feed = handle_intentions(
+                ssri,
+                rpc.clone(),
+                &params.process.binary,
+                context.clone(),
+                &page_items,
+                params.plan.handle_size,
+                &mut report.ssri_failures,
+            )
+            .map_err(TickScanError::Handle)?;
+            handle_skipped += feed.skipped;
+            skipped += feed.skipped;
+            if feed.last_error.is_some() {
+                last_error = feed.last_error;
+            }
+            let handled_now = feed.handled.len();
+            if feed.any_handled {
+                any_handled = true;
+                context = feed.context;
+                fed.extend(feed.handled);
+            }
+            if feed.assemble_now {
+                assemble_now = true;
+                // Indexer cursors are page-granular. If this page was only
+                // partly handled, keep the page start so later Intents on it
+                // are not skipped. If every routed Intention on the page was
+                // handled, advance to the next page.
+                if handled_now + feed.skipped >= page_items.len() {
+                    cursor = page.next_cursor.clone();
+                    exhausted = page.exhausted;
+                    if exhausted {
+                        cursor.clear();
+                    }
+                } else {
+                    cursor = page.page_cursor;
+                }
+                break;
+            }
+        }
+
+        if page.exhausted {
+            exhausted = true;
+            cursor.clear();
+            break;
+        }
+        cursor = page.next_cursor;
+        if started.elapsed() >= limits.time_budget || pages >= limits.max_pages {
+            incomplete = !exhausted;
+            break;
+        }
+    }
+
+    Ok(TickScanHandle {
+        fed,
+        context,
+        any_handled,
+        assemble_now,
+        incomplete,
+        scanned,
+        skipped,
+        handle_skipped,
+        last_error,
+        next_cursor: cursor,
+        exhausted,
+    })
 }
 
 fn can_pause_on_exit_37(process: &ResolvedProcess) -> bool {
