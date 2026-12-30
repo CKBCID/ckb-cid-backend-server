@@ -319,7 +319,7 @@ mod tests {
         let mut failures = SsriFailures::default();
         let err = handle_intentions(&ssri, no_rpc(), &[], vec![0x01], &items, 2, &mut failures)
             .expect_err("assemble values other than 0 or 1 must fail");
-        assert!(matches!(err, SsriError::Unusable(ref m) if m.contains("assemble=2")));
+        assert!(matches!(err, SsriError::InvalidHandleResult(ref m) if m.contains("assemble=2")));
         assert_eq!(*ssri.calls.lock().unwrap(), 1);
     }
 }

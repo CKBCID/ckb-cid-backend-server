@@ -3,13 +3,17 @@
 //! post-merge Process recreate fee top-up (witnesses unchanged).
 
 #[cfg(test)]
+#[path = "../fixtures/legacy_ssri.rs"]
+mod legacy_ssri;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use cid_backend_core::digest_loop::{DigestLoop, NopClock};
     use cid_backend_core::process::ProcessResolver;
     use cid_backend_core::rpc::script_hash32;
-    use cid_backend_core::ssri::{EmbeddedSsri, SsriError, SsriHost};
+    use cid_backend_core::ssri::{SsriError, SsriHost};
     use cid_intention_filter::{BatchPlan, HandleRequest};
     use cid_process_executor::{AssembledTx, MockHost};
     use cid_protocol::{CidArgs, Payload};
@@ -41,14 +45,14 @@ mod tests {
 
     /// Records the last successful assemble molecule bytes for byte-identical checks.
     struct RecordingSsri {
-        inner: EmbeddedSsri,
+        inner: super::legacy_ssri::LegacySsri,
         last: Mutex<Option<Vec<u8>>>,
     }
 
     impl RecordingSsri {
         fn new() -> Self {
             Self {
-                inner: EmbeddedSsri,
+                inner: super::legacy_ssri::LegacySsri,
                 last: Mutex::new(None),
             }
         }

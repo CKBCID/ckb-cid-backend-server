@@ -171,6 +171,28 @@ mod tests {
     }
 
     #[test]
+    fn oversized_page_advances_in_chunks_without_partial_assembly() {
+        let mut config = default_loop_config();
+        config.tick_scan_page_limit = 2;
+        config.tick_scan_max_memory_bytes = 1;
+        let mut loop_ = loop_with_resolver(setup(5), ScriptedSsri::mimic((2, 1)), config, 2);
+
+        for last in [2, 4] {
+            let report = loop_.tick();
+            assert_eq!(report.submitted, 0);
+            assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 0);
+            assert_eq!(*loop_.ssri().handle_calls.lock().unwrap(), last as usize);
+            let expected: Vec<_> = (1..=last)
+                .map(|i| out_point(i, 0).as_slice().to_vec())
+                .collect();
+            assert_eq!(fed_outpoints(loop_.ssri()), expected);
+        }
+        let report = loop_.tick();
+        assert_eq!(report.submitted, 1, "{:?}", report.last_error);
+        assert_eq!(fed_outpoints(loop_.ssri()).len(), 5);
+    }
+
+    #[test]
     fn invalid_assemble_value_is_an_error() {
         let rpc = setup(3);
         let ssri = ScriptedSsri::mimic((2, 2)).with_assemble_on_handle(1, 2);

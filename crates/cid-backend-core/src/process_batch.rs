@@ -488,6 +488,7 @@ where
             break;
         }
 
+        let memory_before_page = memory;
         let mut page_items = Vec::new();
         for item in page.items {
             scanned += 1;
@@ -517,7 +518,10 @@ where
             page_items.push(item);
         }
 
-        if memory > limits.max_memory_bytes {
+        // Cursors only advance by page. Allow one page of matching items
+        // even if it exceeds the budget, or every tick would rewind here.
+        // handle_intentions chunks it and the loop guard stops further reads.
+        if memory_before_page > 0 && memory > limits.max_memory_bytes {
             incomplete = true;
             cursor = page.page_cursor;
             break;

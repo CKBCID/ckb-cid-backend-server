@@ -57,9 +57,9 @@ pub use scan::{
     ScannedIntention, TickScanLimits,
 };
 pub use ssri::{
-    adapt_handle_stdout, decode_handle_result, draft_cell_deps_for_batch, draft_cells_for_feed,
-    encode_handle_result, map_executor_error, EmbeddedSsri, HandleResult, SsriError, SsriHost,
-    HANDLE_ASSEMBLE_CONTINUE, HANDLE_ASSEMBLE_NOW, UNSUPPORTED_FUNDING_LOCK,
+    decode_handle_result, draft_cell_deps_for_batch, draft_cells_for_feed, encode_handle_result,
+    map_executor_error, EmbeddedSsri, HandleResult, SsriError, SsriHost, HANDLE_ASSEMBLE_CONTINUE,
+    HANDLE_ASSEMBLE_NOW, UNSUPPORTED_FUNDING_LOCK,
 };
 pub use submit::{combo_fingerprint, execution_code_key, submit_execution, PendingTx, SubmitState};
 pub use type_id::{

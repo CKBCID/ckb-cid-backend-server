@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use cid_backend_core::digest_loop::{DigestLoop, NopClock};
 use cid_backend_core::host_query::HostQueryRpc;
 use cid_backend_core::rpc::{script_hash32, Rpc, TxStatus};
-use cid_backend_core::ssri::EmbeddedSsri;
 use cid_backend_core::{
     assemble_digest_incompatible, decode_cells, AssembleError, ProcessEntry, RpcError,
     TypeIdCodeDep, TypeIdIdentity,
@@ -32,6 +31,9 @@ use ckb_types::packed::{Byte32, CellDep, CellInput, CellOutput, OutPoint, Script
 use ckb_types::prelude::*;
 use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::{json, Value};
+
+#[path = "../../../tests/fixtures/legacy_ssri.rs"]
+mod legacy_ssri;
 
 const SECP_TYPE_HASH: [u8; 32] =
     hex32("9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8");
@@ -688,7 +690,7 @@ fn scan_resolve_ssri_submit_confirms_on_local_dev_chain() {
         validate_genesis: false,
         log_format: cid_backend_daemon::logging::LogFormat::Json,
     };
-    let mut loop_ = DigestLoop::new(rpc, NopClock, EmbeddedSsri, cfg.to_loop_config());
+    let mut loop_ = DigestLoop::new(rpc, NopClock, legacy_ssri::LegacySsri, cfg.to_loop_config());
     assert!(loop_.register_process(ProcessEntry {
         identity_type_hash: process_type_hash,
         identity: process_state,

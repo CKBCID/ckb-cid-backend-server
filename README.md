@@ -75,11 +75,14 @@ The middle lane calls the Process on the left and CKB services on the right.
    height. A tick keeps paging that Process’s live Intents until the indexer
    is exhausted, `Process.handle` returns `assemble = 1`, or a safety cap
    (pages, time, memory) stops the scan. A safety stop with `assemble = 0`
-   leaves the cursor in place and does not assemble a partial scan. An empty
-   feed or an occupied state ends the round.
+   saves the cursor for the next tick and skips assembly. Because cursors mark
+   page boundaries, the first page with matching Intents can exceed the memory
+   budget. The worker handles it in chunks before stopping or finishing the scan.
+   An empty feed or an occupied state ends the round.
 3. **Handle and assemble.** The [worker](crates/cid-backend-core/src/process_batch.rs)
    passes each chunk and the last successful context to `Process.handle`.
-   Handle stdout is a molecule table `HandleResult { context, assemble }`.
+   Handle stdout must be an exact two-field Molecule table
+   `HandleResult { context, assemble }`. Invalid stdout aborts the batch.
    `assemble = 0` continues scanning; `assemble = 1` stops and assembles with
    that context. Failed chunks leave that context unchanged. If a returned
    context exceeds the argument size limit, the worker stops the batch. After
