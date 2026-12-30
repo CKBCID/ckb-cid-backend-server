@@ -12,8 +12,11 @@ use ckb_types::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Safety caps for one Process tick scan. Hitting a cap with `assemble = 0`
-/// leaves the cursor in place and skips assemble.
+/// Safety caps for one Process tick scan. If a cap stops the scan before
+/// completion, the worker saves the continuation cursor and skips
+/// `Process.assemble` unless `assemble == 1`. The cursor advances past an
+/// oversized first matching page after processing it, but rewinds to the
+/// start of a later page that would exceed the memory cap.
 #[derive(Clone, Copy, Debug)]
 pub struct TickScanLimits {
     pub page_limit: u32,
