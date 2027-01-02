@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 // An unanswered send can still finish after the next status lookup.
 const ADMISSION_GRACE: Duration = Duration::from_secs(30);
 
+/// Upper bound for remembered dry-run / submit rejection fingerprints.
+/// Evicting an old entry only retries that candidate; it cannot submit a
+/// previously accepted spend.
+pub const MAX_REJECTED_COMBOS: usize = 4096;
+
 /// In-memory submit bookkeeping. Restart drops this; the next scan is the
 /// source of truth.
 #[derive(Clone, Debug, Default)]
@@ -54,6 +59,17 @@ impl SubmitState {
             .values()
             .flat_map(|p| p.consumed.iter().chain(p.created.iter()).cloned())
             .collect()
+    }
+
+    pub fn remember_rejection(&mut self, fingerprint: Vec<u8>) {
+        if self.rejected_combos.len() >= MAX_REJECTED_COMBOS
+            && !self.rejected_combos.contains(&fingerprint)
+        {
+            if let Some(evicted) = self.rejected_combos.iter().next().cloned() {
+                self.rejected_combos.remove(&evicted);
+            }
+        }
+        self.rejected_combos.insert(fingerprint);
     }
 }
 
@@ -190,5 +206,16 @@ mod tests {
         let key = transaction_fingerprint(first.as_slice(), &[1]);
         assert_ne!(key, transaction_fingerprint(second.as_slice(), &[1]));
         assert_ne!(key, transaction_fingerprint(first.as_slice(), &[2]));
+    }
+
+    #[test]
+    fn rejected_combos_are_bounded() {
+        let mut state = SubmitState::default();
+        for i in 0..(MAX_REJECTED_COMBOS + 8) {
+            state.remember_rejection(i.to_le_bytes().to_vec());
+        }
+        assert_eq!(state.rejected_combos.len(), MAX_REJECTED_COMBOS);
+        state.remember_rejection(0usize.to_le_bytes().to_vec());
+        assert_eq!(state.rejected_combos.len(), MAX_REJECTED_COMBOS);
     }
 }

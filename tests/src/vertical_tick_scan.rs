@@ -130,6 +130,123 @@ mod tests {
     }
 
     #[test]
+    fn assemble_is_skipped_when_scan_budget_is_already_spent() {
+        struct AssembleCapClock {
+            calls: Arc<Mutex<usize>>,
+            cap: Arc<Mutex<bool>>,
+        }
+        impl Clock for AssembleCapClock {
+            fn sleep(&self, _: Duration) {}
+
+            fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+                let calls = self.calls.clone();
+                let cap = self.cap.clone();
+                let start = Instant::now();
+                Arc::new(move || {
+                    if !*cap.lock().unwrap() {
+                        return start;
+                    }
+                    let n = {
+                        let mut calls = calls.lock().unwrap();
+                        *calls += 1;
+                        *calls
+                    };
+                    // Calls 1-3 cover tick start, scan start, and the first
+                    // page budget check. Call 4 is the assemble gate.
+                    if n >= 4 {
+                        start + Duration::from_secs(2)
+                    } else {
+                        start
+                    }
+                })
+            }
+        }
+
+        let ssri = ScriptedSsri::mimic((2, 2));
+        let cap = Arc::new(Mutex::new(true));
+        let clock = AssembleCapClock {
+            calls: Arc::new(Mutex::new(0)),
+            cap: cap.clone(),
+        };
+        let mut config = default_loop_config();
+        config.tick_scan_time_budget = Duration::from_secs(1);
+        let mut loop_ = DigestLoop::new(setup(5), clock, ssri, config);
+        crate::helpers::register_fixture(&mut loop_, 2);
+        let report = loop_.tick();
+        assert_eq!(report.scanned, 5, "{:?}", report.last_error);
+        assert_eq!(report.submitted, 0, "{:?}", report.last_error);
+        assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 0);
+        assert_eq!(fed_outpoints(loop_.ssri()).len(), 5);
+
+        *cap.lock().unwrap() = false;
+        let second = loop_.tick();
+        assert_eq!(second.submitted, 1, "{:?}", second.last_error);
+        assert_eq!(
+            fed_outpoints(loop_.ssri()).len(),
+            10,
+            "skipped assemble must rescan the same live Intentions"
+        );
+    }
+
+    #[test]
+    fn assemble_budget_skip_rewinds_cursor_after_assemble_now() {
+        struct AfterHandleClock {
+            handles: Arc<Mutex<usize>>,
+            cap: Arc<Mutex<bool>>,
+        }
+        impl Clock for AfterHandleClock {
+            fn sleep(&self, _: Duration) {}
+
+            fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+                let handles = self.handles.clone();
+                let cap = self.cap.clone();
+                let start = Instant::now();
+                Arc::new(move || {
+                    if *cap.lock().unwrap() && *handles.lock().unwrap() > 0 {
+                        start + Duration::from_secs(2)
+                    } else {
+                        start
+                    }
+                })
+            }
+        }
+
+        let ssri = ScriptedSsri::mimic((2, 2)).with_assemble_on_handle(1, HANDLE_ASSEMBLE_NOW);
+        let cap = Arc::new(Mutex::new(true));
+        let clock = AfterHandleClock {
+            handles: ssri.handle_calls.clone(),
+            cap: cap.clone(),
+        };
+        let mut config = default_loop_config();
+        config.tick_scan_time_budget = Duration::from_secs(1);
+        let mut loop_ = DigestLoop::new(setup(5), clock, ssri, config);
+        crate::helpers::register_fixture(&mut loop_, 2);
+        let first = loop_.tick();
+        assert_eq!(first.submitted, 0, "{:?}", first.last_error);
+        assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 0);
+        assert_eq!(
+            fed_outpoints(loop_.ssri()),
+            vec![
+                out_point(1, 0).as_slice().to_vec(),
+                out_point(2, 0).as_slice().to_vec()
+            ]
+        );
+
+        *cap.lock().unwrap() = false;
+        let retry = loop_.tick();
+        assert_eq!(retry.submitted, 1, "{:?}", retry.last_error);
+        let fed = fed_outpoints(loop_.ssri());
+        assert_eq!(
+            &fed[2..4],
+            &[
+                out_point(1, 0).as_slice().to_vec(),
+                out_point(2, 0).as_slice().to_vec()
+            ],
+            "rewound cursor must feed the same Intentions assemble_now selected: {fed:?}"
+        );
+    }
+
+    #[test]
     fn time_cap_skips_assembly_and_resumes_at_next_page() {
         // Each successful handle advances the worker clock by exactly one budget.
         struct HandleClock(Arc<Mutex<usize>>);

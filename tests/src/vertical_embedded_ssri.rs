@@ -171,4 +171,53 @@ mod tests {
             "recreate must pay final-size fee after cell_deps merge"
         );
     }
+
+    #[test]
+    fn embedded_assemble_reuses_one_live_cell_lookup_per_out_point() {
+        let Some(bin) = load_example_binary() else {
+            eprintln!("cid_process_example missing; skipping embedded SSRI e2e");
+            return;
+        };
+
+        let rpc = FakeRpc::new();
+        rpc.set_tip(0);
+        rpc.insert_block_hash(0, [0xAB; 32]);
+        let ts = process_type_script(1);
+        let hash = script_hash32(&ts);
+        let mut intent = intention_cell(1, hash, 600_0000_0000);
+        let user = user_lock();
+        let payload = Payload::from_script(&user).unwrap();
+        let args = CidArgs::new(hash, user, payload).encode().unwrap();
+        let lock = intent.lock().as_builder().args(args.pack()).build();
+        intent.output = intent.output.as_builder().lock(lock).build();
+        let intent_op = intent.out_point.clone();
+        let proc = process_cell(1, 500_0000_0000, vec![]);
+        let proc_op = proc.out_point.clone();
+        rpc.insert_cell(intent);
+        rpc.insert_cell(proc);
+
+        let entry = fixture_process_entry(1);
+        let mut loop_ = DigestLoop::new_with_resolver(
+            rpc,
+            NopClock,
+            super::legacy_ssri::LegacySsri,
+            default_loop_config(),
+            ProcessResolver::for_entry(entry).with_fallback_binary(bin),
+        );
+
+        let _ = loop_.rpc().take_live_cell_reads();
+        let report = loop_.tick();
+        assert_eq!(report.submitted, 1, "{:?}", report.last_error);
+        let reads = loop_.rpc().take_live_cell_reads();
+        assert_eq!(
+            reads.get(&intent_op).copied().unwrap_or(0),
+            1,
+            "assemble session must share one get_live_cell for the Intention: {reads:?}"
+        );
+        assert_eq!(
+            reads.get(&proc_op).copied().unwrap_or(0),
+            2,
+            "Process resolve rechecks the state cell, then assemble shares one lookup: {reads:?}"
+        );
+    }
 }

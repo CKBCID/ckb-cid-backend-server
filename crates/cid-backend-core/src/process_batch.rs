@@ -212,6 +212,11 @@ where
         }
     };
 
+    let tick_started = (params.scan_clock)();
+    let scan_start_cursor = {
+        let worker = state.lock().expect("process worker state");
+        worker.scan_cursor.clone()
+    };
     let scan = match scan_and_handle_tick(rpc.clone(), ssri, &params, &mut report) {
         Ok(scan) => scan,
         Err(TickScanError::Scan(error)) => {
@@ -272,6 +277,23 @@ where
 
     if let Err(reason) = lease.ensure_current() {
         return (mark_cancelled(&mut report, batch.len(), reason), report);
+    }
+
+    // Scan already saved its cursor. Assemble is not interruptible once the
+    // guest starts, so skip it when the tick budget is already spent and
+    // rewind so the fed Intentions are scanned again on the next tick.
+    if (params.scan_clock)().duration_since(tick_started) >= params.scan_limits.time_budget {
+        {
+            let mut worker = state.lock().expect("process worker state");
+            worker.scan_cursor = scan_start_cursor;
+        }
+        tracing::info!(
+            target: LOG_TARGET,
+            event = "tick.assemble_capped",
+            process_type_hash = %hex_pref(&hash),
+            fed = batch.len(),
+        );
+        return (BatchOutcome::Continue, report);
     }
 
     let cells = draft_cells_for_feed(&batch, process);
@@ -342,8 +364,7 @@ where
                 .lock()
                 .expect("process worker state")
                 .submit
-                .rejected_combos
-                .insert(fp);
+                .remember_rejection(fp);
             report.skipped += batch.len();
             return (BatchOutcome::Continue, report);
         }
@@ -640,7 +661,7 @@ fn submit_digest<R: Rpc>(
     match dry_run_gate(rpc, &skeleton.tx) {
         DryRunGate::Rejected(m) => {
             let mut worker = state.lock().expect("process worker state");
-            worker.submit.rejected_combos.insert(fp);
+            worker.submit.remember_rejection(fp);
             report.rejected += 1;
             report.last_error = Some(format!("dry-run rejected: {m}"));
             return None;
@@ -694,7 +715,7 @@ fn submit_digest<R: Rpc>(
             None
         }
         Err(RpcError::SubmitRejected(m)) => {
-            worker.submit.rejected_combos.insert(fp);
+            worker.submit.remember_rejection(fp);
             report.rejected += 1;
             report.last_error = Some(format!("submit rejected: {m}"));
             None
