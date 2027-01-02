@@ -43,6 +43,7 @@ pub use host_query::{
     HostQueryRpc, IndexedLiveCell, RpcHostQuery, DEFAULT_HOST_QUERY_PAGE_LIMIT,
     DEFAULT_HOST_QUERY_TIMEOUT_SECS, FIND_CELL_BY_OUT_POINT, FIND_CELL_DATA_BY_OUT_POINT,
     GET_BLOCK_HASH, GET_CELLS, GET_HEADER, GET_HEADER_BY_NUMBER, GET_LIVE_CELL,
+    HOST_QUERY_PREFETCH_CONCURRENCY,
 };
 pub use process::{ProcessEntry, ProcessResolver, ResolvedProcess};
 pub use process_busy::ProcessBusyMap;
@@ -61,7 +62,10 @@ pub use ssri::{
     map_executor_error, EmbeddedSsri, HandleResult, SsriError, SsriHost, HANDLE_ASSEMBLE_CONTINUE,
     HANDLE_ASSEMBLE_NOW, UNSUPPORTED_FUNDING_LOCK,
 };
-pub use submit::{combo_fingerprint, execution_code_key, submit_execution, PendingTx, SubmitState};
+pub use submit::{
+    combo_fingerprint, execution_code_key, submit_execution, PendingTx, SubmitState,
+    MAX_REJECTED_COMBOS,
+};
 pub use type_id::{
     type_id_script, type_id_script_hash, TypeIdCodeDep, TypeIdIdentity, TYPE_ID_CODE_HASH,
 };

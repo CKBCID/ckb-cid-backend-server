@@ -3,11 +3,56 @@ use crate::rpc::{out_point_key, Rpc, RpcError};
 use ckb_types::core::TransactionView;
 use ckb_types::packed::{Byte32, OutPoint};
 use ckb_types::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // An unanswered send can still finish after the next status lookup.
 const ADMISSION_GRACE: Duration = Duration::from_secs(30);
+
+/// Upper bound for remembered dry-run / submit rejection fingerprints.
+/// Evicting an old entry only retries that candidate; it cannot submit a
+/// previously accepted spend.
+pub const MAX_REJECTED_COMBOS: usize = 4096;
+
+/// Bounded FIFO set. Repeated rejections keep their original insertion order.
+#[derive(Clone, Debug, Default)]
+pub struct RejectedCombos {
+    members: HashSet<Arc<[u8]>>,
+    order: VecDeque<Arc<[u8]>>,
+}
+
+impl RejectedCombos {
+    pub fn contains(&self, fingerprint: &[u8]) -> bool {
+        self.members.contains(fingerprint)
+    }
+
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    pub fn insert(&mut self, fingerprint: Vec<u8>) {
+        if self.contains(&fingerprint) {
+            return;
+        }
+        if self.len() == MAX_REJECTED_COMBOS {
+            let oldest = self.order.pop_front().expect("full rejection cache");
+            self.members.remove(&oldest);
+        }
+        let fingerprint: Arc<[u8]> = fingerprint.into();
+        self.members.insert(fingerprint.clone());
+        self.order.push_back(fingerprint);
+    }
+
+    pub fn clear(&mut self) {
+        self.members.clear();
+        self.order.clear();
+    }
+}
 
 /// In-memory submit bookkeeping. Restart drops this; the next scan is the
 /// source of truth.
@@ -20,7 +65,7 @@ pub struct SubmitState {
     /// transaction-level reject cannot prove an individual Intention is invalid.
     pub rejected: HashSet<Vec<u8>>,
     /// Rejected packed transactions (including witnesses), scoped to execution code.
-    pub rejected_combos: HashSet<Vec<u8>>,
+    pub rejected_combos: RejectedCombos,
     /// Acknowledged or ambiguous tx hash bytes → consumed outpoints treated as in-flight
     /// until the tx is dropped or reaches confirmation depth.
     pub pending: HashMap<Vec<u8>, PendingTx>,
@@ -54,6 +99,10 @@ impl SubmitState {
             .values()
             .flat_map(|p| p.consumed.iter().chain(p.created.iter()).cloned())
             .collect()
+    }
+
+    pub fn remember_rejection(&mut self, fingerprint: Vec<u8>) {
+        self.rejected_combos.insert(fingerprint);
     }
 }
 
@@ -190,5 +239,39 @@ mod tests {
         let key = transaction_fingerprint(first.as_slice(), &[1]);
         assert_ne!(key, transaction_fingerprint(second.as_slice(), &[1]));
         assert_ne!(key, transaction_fingerprint(first.as_slice(), &[2]));
+    }
+
+    #[test]
+    fn rejected_combos_evict_oldest_without_refreshing_duplicates() {
+        let mut state = SubmitState::default();
+        for i in 0..MAX_REJECTED_COMBOS {
+            state.remember_rejection(i.to_le_bytes().to_vec());
+        }
+        for _ in 0..10 {
+            state.remember_rejection(0usize.to_le_bytes().to_vec());
+        }
+        assert_eq!(state.rejected_combos.order.len(), MAX_REJECTED_COMBOS);
+        for i in MAX_REJECTED_COMBOS..MAX_REJECTED_COMBOS + 2 {
+            state.remember_rejection(i.to_le_bytes().to_vec());
+        }
+        let cache = &mut state.rejected_combos;
+        assert_eq!(cache.len(), MAX_REJECTED_COMBOS);
+        for i in 0..MAX_REJECTED_COMBOS + 2 {
+            assert_eq!(cache.contains(&i.to_le_bytes()), i >= 2, "fingerprint {i}");
+        }
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.order.is_empty());
+    }
+
+    #[test]
+    fn rejected_combos_are_bounded() {
+        let mut state = SubmitState::default();
+        for i in 0..(MAX_REJECTED_COMBOS + 8) {
+            state.remember_rejection(i.to_le_bytes().to_vec());
+        }
+        assert_eq!(state.rejected_combos.len(), MAX_REJECTED_COMBOS);
+        state.remember_rejection(0usize.to_le_bytes().to_vec());
+        assert_eq!(state.rejected_combos.len(), MAX_REJECTED_COMBOS);
     }
 }

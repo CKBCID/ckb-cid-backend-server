@@ -277,14 +277,23 @@ impl SsriHost for EmbeddedSsri {
         rpc: Arc<R>,
         binary: &[u8],
         context: &[u8],
-        _draft_cells: &[DraftCell],
+        draft_cells: &[DraftCell],
         _tip: u64,
     ) -> Result<Option<AssembledTx>, SsriError>
     where
         R: HostQueryRpc + Send + Sync + 'static,
     {
+        // Fresh session: live recheck after scan. Prefetch fills the session
+        // cache so guest output/data/retry syscalls share those lookups.
+        let host = RpcHostQuery::new(rpc);
+        let out_points: Vec<_> = draft_cells
+            .iter()
+            .map(|cell| cell.out_point.clone())
+            .collect();
+        host.prefetch_live_cells(&out_points)
+            .map_err(|e| SsriError::Unusable(format!("host prefetch: {e}")))?;
         ProcessExecutor::new(binary.to_vec())
-            .assemble(context, RpcHostQuery::new(rpc))
+            .assemble(context, host)
             .map_err(map_executor_error)
     }
 }

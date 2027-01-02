@@ -223,6 +223,7 @@ pub fn with_confirmation_header_deps(
     let raw = tx.raw();
     let mut header_deps: Vec<Byte32> = raw.header_deps().into_iter().collect();
     let original_len = header_deps.len();
+    let mut hashes_by_height = std::collections::HashMap::new();
 
     for input in &assembled.inputs {
         let op = input.previous_output();
@@ -233,10 +234,16 @@ pub fn with_confirmation_header_deps(
             continue;
         };
         let number = item.confirmation_block_number;
-        let hash = rpc
-            .get_block_hash(number)
-            .map_err(HeaderDepError::Lookup)?
-            .ok_or(HeaderDepError::Missing { number })?;
+        let hash = if let Some(hash) = hashes_by_height.get(&number).copied() {
+            hash
+        } else {
+            let hash = rpc
+                .get_block_hash(number)
+                .map_err(HeaderDepError::Lookup)?
+                .ok_or(HeaderDepError::Missing { number })?;
+            hashes_by_height.insert(number, hash);
+            hash
+        };
         if header_deps.iter().any(|d| d.as_slice() == hash.as_slice()) {
             continue;
         }
@@ -1075,6 +1082,17 @@ mod tests {
     struct BlockHashRpc {
         known: std::collections::HashMap<u64, [u8; 32]>,
         fail: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlockHashRpc {
+        fn new(known: std::collections::HashMap<u64, [u8; 32]>, fail: bool) -> Self {
+            Self {
+                known,
+                fail,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
     }
 
     impl crate::host_query::HostQueryRpc for BlockHashRpc {
@@ -1086,6 +1104,7 @@ mod tests {
         }
 
         fn get_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, crate::rpc::RpcError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
                 return Err(crate::rpc::RpcError::Unavailable("injected".into()));
             }
@@ -1132,14 +1151,14 @@ mod tests {
         unspent.confirmation_block_number = 1_002;
 
         let assembled = valid_assembled(&[a.clone(), b.clone()], &proc);
-        let rpc = BlockHashRpc {
-            known: std::collections::HashMap::from([
+        let rpc = BlockHashRpc::new(
+            std::collections::HashMap::from([
                 (1_000, [0xA0; 32]),
                 (1_001, [0xA1; 32]),
                 (1_002, [0xA2; 32]),
             ]),
-            fail: false,
-        };
+            false,
+        );
         let out =
             with_confirmation_header_deps(&assembled, &[a, b, unspent], &rpc).expect("header deps");
         assert_eq!(header_deps_of(&out), vec![[0xA0; 32], [0xA1; 32]]);
@@ -1154,12 +1173,17 @@ mod tests {
         b.confirmation_block_number = 1_000;
 
         let assembled = valid_assembled(&[a.clone(), b.clone()], &proc);
-        let rpc = BlockHashRpc {
-            known: std::collections::HashMap::from([(1_000, [0xA0; 32])]),
-            fail: false,
-        };
+        let rpc = BlockHashRpc::new(
+            std::collections::HashMap::from([(1_000, [0xA0; 32])]),
+            false,
+        );
         let out = with_confirmation_header_deps(&assembled, &[a, b], &rpc).expect("header deps");
         assert_eq!(header_deps_of(&out), vec![[0xA0; 32]]);
+        assert_eq!(
+            rpc.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "same confirmation height must reuse one get_block_hash"
+        );
     }
 
     #[test]
@@ -1168,10 +1192,7 @@ mod tests {
         let mut a = intention(1, proc.type_hash, 100_000_000_000);
         a.confirmation_block_number = 1_000;
         let assembled = valid_assembled(std::slice::from_ref(&a), &proc);
-        let rpc = BlockHashRpc {
-            known: std::collections::HashMap::new(),
-            fail: false,
-        };
+        let rpc = BlockHashRpc::new(std::collections::HashMap::new(), false);
         match with_confirmation_header_deps(&assembled, &[a], &rpc).unwrap_err() {
             HeaderDepError::Missing { number } => assert_eq!(number, 1_000),
             other => panic!("unexpected: {other:?}"),
@@ -1184,10 +1205,7 @@ mod tests {
         let mut a = intention(1, proc.type_hash, 100_000_000_000);
         a.confirmation_block_number = 1_000;
         let assembled = valid_assembled(std::slice::from_ref(&a), &proc);
-        let rpc = BlockHashRpc {
-            known: std::collections::HashMap::new(),
-            fail: true,
-        };
+        let rpc = BlockHashRpc::new(std::collections::HashMap::new(), true);
         match with_confirmation_header_deps(&assembled, &[a], &rpc).unwrap_err() {
             HeaderDepError::Lookup(_) => {}
             other => panic!("unexpected: {other:?}"),
@@ -1203,10 +1221,7 @@ mod tests {
             vec![proc.live_cell.output.clone()],
             vec![proc.live_cell.data.clone()],
         );
-        let rpc = BlockHashRpc {
-            known: std::collections::HashMap::new(),
-            fail: false,
-        };
+        let rpc = BlockHashRpc::new(std::collections::HashMap::new(), false);
         let out = with_confirmation_header_deps(&assembled, &[fed], &rpc).expect("unchanged");
         assert_eq!(out.as_molecule_bytes(), assembled.as_molecule_bytes());
     }

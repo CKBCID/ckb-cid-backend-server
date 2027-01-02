@@ -27,8 +27,9 @@ use cid_process_executor::{
 };
 use ckb_types::packed::{CellOutput, Header, OutPoint};
 use ckb_types::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Syscall numbers (ckb-ssri-std native injection catalog).
 pub const FIND_CELL_BY_OUT_POINT: u64 = 2287;
@@ -45,6 +46,9 @@ pub const DEFAULT_HOST_QUERY_PAGE_LIMIT: u32 = 50;
 
 /// Documented upper bound for RPC host-query round-trips (seconds).
 pub const DEFAULT_HOST_QUERY_TIMEOUT_SECS: u64 = 10;
+
+/// Max concurrent `get_live_cell` lookups when prefetching one assemble session.
+pub const HOST_QUERY_PREFETCH_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostQueryError {
@@ -128,18 +132,124 @@ pub trait HostQueryRpc {
     }
 }
 
+/// One host-query session cache. [`RpcHostQuery::new`] starts empty so a later
+/// assemble still rechecks liveness after the scan. Clones share the session.
+#[derive(Debug, Default)]
+struct HostQuerySession {
+    live_cells: Mutex<HashMap<Vec<u8>, Option<LiveCell>>>,
+    block_hashes: Mutex<HashMap<u64, Option<[u8; 32]>>>,
+}
+
 /// Adapter: [`HostQueryRpc`] → executor [`HostQuery`] (all 8 syscalls).
 ///
 /// Holds [`Arc`] so it satisfies `ProcessExecutor::assemble`'s
 /// `H: HostQuery + Send + 'static` bound on the live path.
+///
+/// Successful `get_live_cell` results (including a missing cell) are cached for
+/// this session so `find_cell_by_out_point`, `find_cell_data_by_out_point`, and
+/// a guest buffer retry share one node lookup. RPC errors are not cached.
 #[derive(Clone, Debug)]
 pub struct RpcHostQuery<R: ?Sized> {
     pub rpc: Arc<R>,
+    session: Arc<HostQuerySession>,
 }
 
 impl<R: ?Sized> RpcHostQuery<R> {
     pub fn new(rpc: Arc<R>) -> Self {
-        Self { rpc }
+        Self {
+            rpc,
+            session: Arc::new(HostQuerySession::default()),
+        }
+    }
+}
+
+impl<R> RpcHostQuery<R>
+where
+    R: HostQueryRpc + ?Sized,
+{
+    fn cached_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
+        let key = out_point.as_slice().to_vec();
+        if let Some(hit) = self
+            .session
+            .live_cells
+            .lock()
+            .expect("host query live-cell cache")
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let live = self.rpc.get_live_cell(out_point)?;
+        self.session
+            .live_cells
+            .lock()
+            .expect("host query live-cell cache")
+            .insert(key, live.clone());
+        Ok(live)
+    }
+
+    fn cached_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, RpcError> {
+        if let Some(hit) = self
+            .session
+            .block_hashes
+            .lock()
+            .expect("host query block-hash cache")
+            .get(&number)
+            .copied()
+        {
+            return Ok(hit);
+        }
+        let hash = self.rpc.get_block_hash(number)?;
+        self.session
+            .block_hashes
+            .lock()
+            .expect("host query block-hash cache")
+            .insert(number, hash);
+        Ok(hash)
+    }
+
+    /// Load `out_points` into this session with bounded parallelism.
+    ///
+    /// A missing cell is cached as absent. The first RPC error fails the
+    /// prefetch so assemble can retry instead of treating a transport failure
+    /// as a spent cell.
+    pub fn prefetch_live_cells(&self, out_points: &[OutPoint]) -> Result<(), RpcError>
+    where
+        R: Send + Sync,
+    {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for out_point in out_points {
+            if seen.insert(out_point.as_slice().to_vec()) {
+                unique.push(out_point.clone());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let workers = unique.len().min(HOST_QUERY_PREFETCH_CONCURRENCY).max(1);
+        if workers == 1 {
+            for out_point in &unique {
+                self.cached_live_cell(out_point)?;
+            }
+            return Ok(());
+        }
+        let chunk = unique.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut joins = Vec::new();
+            for slice in unique.chunks(chunk) {
+                joins.push(scope.spawn(move || {
+                    for out_point in slice {
+                        self.cached_live_cell(out_point)?;
+                    }
+                    Ok::<(), RpcError>(())
+                }));
+            }
+            for join in joins {
+                join.join().expect("host-query prefetch thread panicked")?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -149,13 +259,13 @@ where
 {
     fn find_cell_by_out_point(&self, out_point: &[u8]) -> Option<Vec<u8>> {
         let op = OutPoint::from_slice(out_point).ok()?;
-        let live = self.rpc.get_live_cell(&op).ok().flatten()?;
+        let live = self.cached_live_cell(&op).ok().flatten()?;
         Some(encode_cell_output(&live.output))
     }
 
     fn find_cell_data_by_out_point(&self, out_point: &[u8]) -> Option<Vec<u8>> {
         let op = OutPoint::from_slice(out_point).ok()?;
-        let live = self.rpc.get_live_cell(&op).ok().flatten()?;
+        let live = self.cached_live_cell(&op).ok().flatten()?;
         Some(encode_cell_data(&live.data))
     }
 
@@ -166,8 +276,7 @@ where
     ) -> Result<Vec<u8>, ExecHostQueryError> {
         let live = match OutPoint::from_slice(out_point) {
             Ok(op) => self
-                .rpc
-                .get_live_cell(&op)
+                .cached_live_cell(&op)
                 .map_err(|_| ExecHostQueryError::Encoding)?,
             Err(_) => return Err(ExecHostQueryError::InvalidArgs),
         };
@@ -200,7 +309,7 @@ where
     }
 
     fn get_block_hash(&self, number: u64) -> Option<[u8; 32]> {
-        self.rpc.get_block_hash(number).ok().flatten()
+        self.cached_block_hash(number).ok().flatten()
     }
 
     fn get_cells(
@@ -211,7 +320,7 @@ where
         last_cursor: &[u8],
     ) -> Result<Vec<u8>, ExecHostQueryError> {
         // Validate molecule SearchKey + order up front (match MockHost errno).
-        let _: SearchKey = serde_molecule::from_slice(search_key, false)
+        let key: SearchKey = serde_molecule::from_slice(search_key, false)
             .map_err(|_| ExecHostQueryError::InvalidArgs)?;
         if order > 1 {
             return Err(ExecHostQueryError::InvalidArgs);
@@ -223,10 +332,21 @@ where
             .rpc
             .get_cells_page(search_key, order, page_limit, last_cursor)
             .map_err(|_| ExecHostQueryError::Encoding)?;
-        let with_data = serde_molecule::from_slice::<SearchKey>(search_key, false)
-            .ok()
-            .and_then(|k| k.with_data)
-            .unwrap_or(true);
+        // Metadata-only pages represent omitted data as empty bytes. Only
+        // cache complete cells for later out-point loads.
+        let with_data = key.with_data.unwrap_or(true);
+        if with_data {
+            let mut cache = self
+                .session
+                .live_cells
+                .lock()
+                .expect("host query live-cell cache");
+            for indexed in &cells {
+                cache
+                    .entry(indexed.cell.out_point.as_slice().to_vec())
+                    .or_insert_with(|| Some(indexed.cell.clone()));
+            }
+        }
         let objects: Vec<IndexerCell> = cells
             .iter()
             .map(|indexed| IndexerCell {
@@ -273,25 +393,24 @@ pub fn seed_mock_host_for_draft<R: HostQueryRpc>(
     tip_number: Option<u64>,
 ) -> Result<MockHost, HostQueryError> {
     let host = MockHost::new();
+    let tip_hash = match tip_number {
+        Some(number) => rpc.get_block_hash(number).map_err(HostQueryError::Rpc)?,
+        None => None,
+    };
     for draft in draft_cells {
         let live = rpc
             .get_live_cell(&draft.out_point)
             .map_err(HostQueryError::Rpc)?
             .ok_or_else(|| HostQueryError::MissingLiveCell(draft.out_point.clone()))?;
         let mut cell = HostCell::new(live.output, live.data);
-        if let Some(number) = tip_number {
-            if let Ok(Some(hash)) = rpc.get_block_hash(number) {
-                cell.block_hash = Some(hash);
-                cell.block_number = Some(number);
-            }
+        if let (Some(number), Some(hash)) = (tip_number, tip_hash) {
+            cell.block_hash = Some(hash);
+            cell.block_number = Some(number);
         }
         host.insert_cell_ex(live.out_point, cell);
     }
     if let Some(number) = tip_number {
-        let hash = rpc
-            .get_block_hash(number)
-            .map_err(HostQueryError::Rpc)?
-            .ok_or(HostQueryError::MissingBlockHash { number })?;
+        let hash = tip_hash.ok_or(HostQueryError::MissingBlockHash { number })?;
         // Headers are optional for tip seeding: Process.assemble only probes
         // `get_block_hash`; incomplete/missing header RPC must not fail the tick.
         match rpc.get_header_by_number(number) {
@@ -499,6 +618,8 @@ mod tests {
         fail_transactions: bool,
         /// All cells for get_cells_page (filtered via MockHost).
         index: Mutex<MockHost>,
+        live_cell_calls: std::sync::atomic::AtomicUsize,
+        block_hash_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl StubHostRpc {
@@ -511,6 +632,8 @@ mod tests {
                 transactions: HashMap::new(),
                 fail_transactions: false,
                 index: Mutex::new(MockHost::new()),
+                live_cell_calls: std::sync::atomic::AtomicUsize::new(0),
+                block_hash_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -555,10 +678,14 @@ mod tests {
         }
 
         fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
+            self.live_cell_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.cells.get(out_point.as_slice()).cloned())
         }
 
         fn get_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, RpcError> {
+            self.block_hash_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.block_hashes.get(&number).copied())
         }
 
@@ -593,7 +720,10 @@ mod tests {
                     continue;
                 };
                 cells.push(IndexedLiveCell {
-                    cell: live.clone(),
+                    cell: LiveCell {
+                        data: obj.output_data.clone().unwrap_or_default(),
+                        ..live.clone()
+                    },
                     block_number: obj.block_number,
                     tx_index: obj.tx_index,
                 });
@@ -941,6 +1071,196 @@ mod tests {
         assert_ne!(
             pag0.objects[0].out_point.tx_hash,
             pag1.objects[0].out_point.tx_hash
+        );
+    }
+
+    #[test]
+    fn host_query_session_reuses_one_live_cell_lookup() {
+        let live = live_at(0xC1, 10);
+        let mut rpc = StubHostRpc::new();
+        rpc.insert(live.clone());
+        let rpc = Arc::new(rpc);
+        let hq = RpcHostQuery::new(rpc.clone());
+        let op = live.out_point.as_slice();
+        assert_eq!(
+            HostQuery::find_cell_by_out_point(&hq, op).as_deref(),
+            Some(live.output.as_slice())
+        );
+        assert_eq!(
+            HostQuery::find_cell_data_by_out_point(&hq, op).as_deref(),
+            Some(live.data.as_slice())
+        );
+        // Guest buffer retry of the same output load.
+        assert_eq!(
+            HostQuery::find_cell_by_out_point(&hq, op).as_deref(),
+            Some(live.output.as_slice())
+        );
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let next = RpcHostQuery::new(rpc.clone());
+        assert!(HostQuery::find_cell_by_out_point(&next, op).is_some());
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a new host-query session must recheck liveness"
+        );
+    }
+
+    #[test]
+    fn prefetch_live_cells_fills_session_cache() {
+        let mut rpc = StubHostRpc::new();
+        let cells: Vec<_> = (1u8..=10).map(|i| live_at(i, 10)).collect();
+        for cell in &cells {
+            rpc.insert(cell.clone());
+        }
+        let rpc = Arc::new(rpc);
+        let hq = RpcHostQuery::new(rpc.clone());
+        let ops: Vec<_> = cells.iter().map(|c| c.out_point.clone()).collect();
+        hq.prefetch_live_cells(&ops).expect("prefetch");
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            10
+        );
+        for cell in &cells {
+            assert!(HostQuery::find_cell_by_out_point(&hq, cell.out_point.as_slice()).is_some());
+            assert!(
+                HostQuery::find_cell_data_by_out_point(&hq, cell.out_point.as_slice()).is_some()
+            );
+        }
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            10
+        );
+    }
+
+    #[test]
+    fn get_cells_seeds_session_cache_for_later_out_point_loads() {
+        check_page_cache(Some(true), 0);
+        check_page_cache(None, 0);
+    }
+
+    #[test]
+    fn metadata_only_page_requires_live_cell_lookup_for_data() {
+        check_page_cache(Some(false), 1);
+    }
+
+    fn check_page_cache(with_data: Option<bool>, expected_calls: usize) {
+        let live = live_at(0xC3, 10);
+        let mut rpc = StubHostRpc::new();
+        rpc.insert(live.clone());
+        let rpc = Arc::new(rpc);
+        let hq = RpcHostQuery::new(rpc.clone());
+        let key = SearchKey {
+            script: HqScript {
+                code_hash: live.output.lock().code_hash().unpack(),
+                hash_type: live.output.lock().hash_type().into(),
+                args: live.output.lock().args().raw_data().to_vec(),
+            },
+            script_type: ScriptType::Lock,
+            script_search_mode: Some(SearchMode::Prefix),
+            filter: None,
+            with_data,
+            group_by_transaction: None,
+        };
+        let key_bytes = serde_molecule::to_vec(&key, false).unwrap();
+        let page = HostQuery::get_cells(&hq, &key_bytes, 0, 10, &[]).unwrap();
+        let pag: Pagination = serde_molecule::from_slice(&page, false).unwrap();
+        assert_eq!(pag.objects.len(), 1);
+        assert_eq!(
+            pag.objects[0].output_data,
+            with_data.unwrap_or(true).then(|| live.data.clone())
+        );
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            HostQuery::find_cell_data_by_out_point(&hq, live.out_point.as_slice()).as_deref(),
+            Some(live.data.as_slice())
+        );
+        assert_eq!(
+            HostQuery::find_cell_by_out_point(&hq, live.out_point.as_slice()).as_deref(),
+            Some(live.output.as_slice())
+        );
+        assert_eq!(
+            rpc.live_cell_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected_calls
+        );
+    }
+
+    #[test]
+    fn host_query_session_does_not_cache_rpc_errors() {
+        struct FailOnce {
+            inner: StubHostRpc,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl HostQueryRpc for FailOnce {
+            fn get_live_cell(&self, out_point: &OutPoint) -> Result<Option<LiveCell>, RpcError> {
+                if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(RpcError::Unavailable("injected".into()));
+                }
+                self.inner.get_live_cell(out_point)
+            }
+            fn get_block_hash(&self, number: u64) -> Result<Option<[u8; 32]>, RpcError> {
+                self.inner.get_block_hash(number)
+            }
+            fn get_header_by_number(&self, number: u64) -> Result<Option<Vec<u8>>, RpcError> {
+                self.inner.get_header_by_number(number)
+            }
+            fn get_header(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+                self.inner.get_header(hash)
+            }
+            fn get_cells_page(
+                &self,
+                search_key_molecule: &[u8],
+                order: u64,
+                limit: u32,
+                after: &[u8],
+            ) -> Result<(Vec<IndexedLiveCell>, Vec<u8>), RpcError> {
+                self.inner
+                    .get_cells_page(search_key_molecule, order, limit, after)
+            }
+        }
+
+        let live = live_at(0xC2, 10);
+        let mut inner = StubHostRpc::new();
+        inner.insert(live.clone());
+        let rpc = Arc::new(FailOnce {
+            inner,
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let hq = RpcHostQuery::new(rpc);
+        assert!(HostQuery::find_cell_by_out_point(&hq, live.out_point.as_slice()).is_none());
+        assert!(HostQuery::find_cell_by_out_point(&hq, live.out_point.as_slice()).is_some());
+    }
+
+    #[test]
+    fn seed_mock_host_for_draft_fetches_tip_hash_once() {
+        let live = live_at(0x22, 50_000_000_000);
+        let mut rpc = StubHostRpc::new();
+        rpc.insert(live.clone());
+        rpc.insert_hash(7, [0x77; 32]);
+        let draft = DraftCell {
+            out_point: live.out_point.clone(),
+            output: live.output.clone(),
+            data: live.data.clone(),
+            confirmation_block_number: 0,
+        };
+        let host = seed_mock_host_for_draft(&rpc, &[draft.clone(), draft], Some(7)).expect("seed");
+        assert_eq!(host.get_block_hash(7), Some([0x77; 32]));
+        assert_eq!(
+            rpc.block_hash_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 
