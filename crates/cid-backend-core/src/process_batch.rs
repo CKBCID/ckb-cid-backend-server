@@ -279,14 +279,19 @@ where
         return (mark_cancelled(&mut report, batch.len(), reason), report);
     }
 
-    // Scan already saved its cursor. Assemble is not interruptible once the
-    // guest starts, so skip it when the tick budget is already spent and
-    // rewind so the fed Intentions are scanned again on the next tick.
-    if (params.scan_clock)().duration_since(tick_started) >= params.scan_limits.time_budget {
-        {
-            let mut worker = state.lock().expect("process worker state");
+    // Rewind once so the next eligible tick can replay the fed Intentions.
+    // A consistently slow scan must still get an assemble attempt.
+    let over_budget =
+        (params.scan_clock)().duration_since(tick_started) >= params.scan_limits.time_budget;
+    let defer_assemble = {
+        let mut worker = state.lock().expect("process worker state");
+        worker.assemble_deferred = over_budget && !worker.assemble_deferred;
+        if worker.assemble_deferred {
             worker.scan_cursor = scan_start_cursor;
         }
+        worker.assemble_deferred
+    };
+    if defer_assemble {
         tracing::info!(
             target: LOG_TARGET,
             event = "tick.assemble_capped",

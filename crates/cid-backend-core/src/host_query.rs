@@ -320,7 +320,7 @@ where
         last_cursor: &[u8],
     ) -> Result<Vec<u8>, ExecHostQueryError> {
         // Validate molecule SearchKey + order up front (match MockHost errno).
-        let _: SearchKey = serde_molecule::from_slice(search_key, false)
+        let key: SearchKey = serde_molecule::from_slice(search_key, false)
             .map_err(|_| ExecHostQueryError::InvalidArgs)?;
         if order > 1 {
             return Err(ExecHostQueryError::InvalidArgs);
@@ -332,9 +332,10 @@ where
             .rpc
             .get_cells_page(search_key, order, page_limit, last_cursor)
             .map_err(|_| ExecHostQueryError::Encoding)?;
-        // Live adapters fetch cell data even when the guest asked for metadata
-        // only. Seed the session so a later out-point load shares that lookup.
-        {
+        // Metadata-only pages represent omitted data as empty bytes. Only
+        // cache complete cells for later out-point loads.
+        let with_data = key.with_data.unwrap_or(true);
+        if with_data {
             let mut cache = self
                 .session
                 .live_cells
@@ -346,10 +347,6 @@ where
                     .or_insert_with(|| Some(indexed.cell.clone()));
             }
         }
-        let with_data = serde_molecule::from_slice::<SearchKey>(search_key, false)
-            .ok()
-            .and_then(|k| k.with_data)
-            .unwrap_or(true);
         let objects: Vec<IndexerCell> = cells
             .iter()
             .map(|indexed| IndexerCell {
@@ -723,7 +720,10 @@ mod tests {
                     continue;
                 };
                 cells.push(IndexedLiveCell {
-                    cell: live.clone(),
+                    cell: LiveCell {
+                        data: obj.output_data.clone().unwrap_or_default(),
+                        ..live.clone()
+                    },
                     block_number: obj.block_number,
                     tx_index: obj.tx_index,
                 });
@@ -1142,6 +1142,16 @@ mod tests {
 
     #[test]
     fn get_cells_seeds_session_cache_for_later_out_point_loads() {
+        check_page_cache(Some(true), 0);
+        check_page_cache(None, 0);
+    }
+
+    #[test]
+    fn metadata_only_page_requires_live_cell_lookup_for_data() {
+        check_page_cache(Some(false), 1);
+    }
+
+    fn check_page_cache(with_data: Option<bool>, expected_calls: usize) {
         let live = live_at(0xC3, 10);
         let mut rpc = StubHostRpc::new();
         rpc.insert(live.clone());
@@ -1156,7 +1166,7 @@ mod tests {
             script_type: ScriptType::Lock,
             script_search_mode: Some(SearchMode::Prefix),
             filter: None,
-            with_data: Some(false),
+            with_data,
             group_by_transaction: None,
         };
         let key_bytes = serde_molecule::to_vec(&key, false).unwrap();
@@ -1164,23 +1174,26 @@ mod tests {
         let pag: Pagination = serde_molecule::from_slice(&page, false).unwrap();
         assert_eq!(pag.objects.len(), 1);
         assert_eq!(
+            pag.objects[0].output_data,
+            with_data.unwrap_or(true).then(|| live.data.clone())
+        );
+        assert_eq!(
             rpc.live_cell_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
-        );
-        assert_eq!(
-            HostQuery::find_cell_by_out_point(&hq, live.out_point.as_slice()).as_deref(),
-            Some(live.output.as_slice())
         );
         assert_eq!(
             HostQuery::find_cell_data_by_out_point(&hq, live.out_point.as_slice()).as_deref(),
             Some(live.data.as_slice())
         );
         assert_eq!(
+            HostQuery::find_cell_by_out_point(&hq, live.out_point.as_slice()).as_deref(),
+            Some(live.output.as_slice())
+        );
+        assert_eq!(
             rpc.live_cell_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "get_cells must seed the session cache for later out-point loads"
+            expected_calls
         );
     }
 

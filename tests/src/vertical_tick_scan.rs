@@ -246,20 +246,41 @@ mod tests {
         );
     }
 
+    // Each successful handle advances the worker clock by exactly one budget.
+    struct HandleClock(Arc<Mutex<usize>>);
+    impl Clock for HandleClock {
+        fn sleep(&self, _: Duration) {}
+
+        fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+            let calls = self.0.clone();
+            let start = Instant::now();
+            Arc::new(move || start + Duration::from_secs(*calls.lock().unwrap() as u64))
+        }
+    }
+
+    #[test]
+    fn consistently_slow_handles_still_submit_on_retry() {
+        let ssri = ScriptedSsri::mimic((2, 2));
+        let clock = HandleClock(ssri.handle_calls.clone());
+        let mut config = default_loop_config();
+        config.tick_scan_time_budget = Duration::from_secs(1);
+        let mut loop_ = DigestLoop::new(setup(5), clock, ssri, config);
+        crate::helpers::register_fixture(&mut loop_, 2);
+
+        assert_eq!(loop_.tick().submitted, 0);
+        assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 0);
+        let first = fed_outpoints(loop_.ssri());
+        assert_eq!(first.len(), 5);
+
+        let retry = loop_.tick();
+        assert_eq!(retry.submitted, 1, "{:?}", retry.last_error);
+        assert_eq!(*loop_.ssri().assemble_calls.lock().unwrap(), 1);
+        assert_eq!(&fed_outpoints(loop_.ssri())[first.len()..], first);
+        assert_eq!(loop_.rpc().submitted()[0].inputs().len(), 6);
+    }
+
     #[test]
     fn time_cap_skips_assembly_and_resumes_at_next_page() {
-        // Each successful handle advances the worker clock by exactly one budget.
-        struct HandleClock(Arc<Mutex<usize>>);
-        impl Clock for HandleClock {
-            fn sleep(&self, _: Duration) {}
-
-            fn scan_clock(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
-                let calls = self.0.clone();
-                let start = Instant::now();
-                Arc::new(move || start + Duration::from_secs(*calls.lock().unwrap() as u64))
-            }
-        }
-
         let ssri = ScriptedSsri::mimic((2, 2));
         let clock = HandleClock(ssri.handle_calls.clone());
         let mut config = default_loop_config();

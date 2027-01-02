@@ -48,6 +48,8 @@ pub struct ProcessWorkerState {
     last_process_code: Option<OutPoint>,
     /// Indexer scan cursor for the engine tick (opaque bytes). Memory-only.
     pub(crate) scan_cursor: Vec<u8>,
+    /// Survives incomplete scans until the next assemble attempt.
+    pub(crate) assemble_deferred: bool,
 }
 
 impl ProcessWorkerState {
@@ -66,6 +68,7 @@ impl ProcessWorkerState {
             quarantines: HashSet::new(),
             last_process_code: None,
             scan_cursor: Vec::new(),
+            assemble_deferred: false,
         }
     }
 
